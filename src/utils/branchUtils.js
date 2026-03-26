@@ -135,15 +135,15 @@ export const hasPermission = (user, permission) => {
 }
 
 /**
- * Check if user can edit data (not admin - admin is monitor only)
+ * Check if user can edit data
  * @param {object} user - Optional user object (defaults to current user from session)
  */
 export const canEditData = (user = null) => {
   const targetUser = user || getCurrentUser()
   if (!targetUser) return false
   
-  // Admin can only monitor, not edit
-  if (targetUser.role === 'admin') return false
+  // Admin has full edit access
+  if (targetUser.role === 'admin') return true
   
   // Manager and cashier can edit their branch data
   return true
@@ -164,8 +164,8 @@ export const canEditModule = (user, module) => {
   }
   if (!targetUser) return false
   
-  // Admin is read-only for all modules
-  if (targetUser.role === 'admin') return false
+  // Admin has full edit access to all modules
+  if (targetUser.role === 'admin') return true
   
   // Manager has full edit access to their branch
   if (targetUser.role === 'manager') return true
@@ -251,8 +251,8 @@ export const filterByBranch = (data, selectedBranchId = null) => {
   // Use selected branch for admin, or user's branch for others
   const branchId = selectedBranchId || getCurrentBranchId()
   
-  // If still no branch ID (shouldn't happen), return all
-  if (!branchId) return data
+  // Fail closed for non-admin users with missing branch assignment.
+  if (!branchId) return user.role === 'admin' ? data : []
   
   // Filter by branch
   return data.filter(item => {

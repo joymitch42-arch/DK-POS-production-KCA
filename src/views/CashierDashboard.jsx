@@ -20,6 +20,9 @@ import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, 
 export default function CashierDashboard({ currentUser }) {
   const { branches } = useBranchContext()
   const cashierBranchId = currentUser?.branchId
+  const getTransactionTimestamp = (transaction) => (
+    transaction?.timestamp || transaction?.createdAt || transaction?.created_at || null
+  )
   
   const [dashboardData, setDashboardData] = useState({
     dailyTotal: 0,
@@ -114,7 +117,9 @@ export default function CashierDashboard({ currentUser }) {
         } else {
           // No active shift - show date-filtered transactions (using business day boundary)
           metricsTransactions = cashierTransactions.filter(t => {
-            return isInBusinessDay(t.timestamp, filterDate)
+            const transactionTimestamp = getTransactionTimestamp(t)
+            if (!transactionTimestamp) return false
+            return isInBusinessDay(transactionTimestamp, filterDate)
           })
         }
         
@@ -128,10 +133,14 @@ export default function CashierDashboard({ currentUser }) {
         
         // Format ALL cashier transactions for Recent Transactions (allows shift filter to work across dates)
         const allFormattedTransactions = cashierTransactions
-          .sort((a, b) => new Date(b.timestamp) - new Date(a.timestamp))
+          .sort((a, b) => {
+            const bTime = new Date(getTransactionTimestamp(b) || 0).getTime()
+            const aTime = new Date(getTransactionTimestamp(a) || 0).getTime()
+            return bTime - aTime
+          })
           .map(t => {
             // Use timestamp or createdAt (Supabase) for time calculation
-            const txnTime = t.timestamp || t.createdAt
+            const txnTime = getTransactionTimestamp(t)
             const txnDate = new Date(txnTime)
             const timeDiff = Date.now() - txnDate.getTime()
             const minutes = Math.floor(timeDiff / 60000)

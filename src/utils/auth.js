@@ -282,7 +282,7 @@ export const authenticateUser = async (email, password) => {
         // Find user in Supabase by email (use maybeSingle to avoid 406 on no results)
         const { data: supabaseUser, error: fetchError } = await supabase
           .from('users')
-          .select('id,email,password_hash,name,role,is_active,admin_id,created_by,branch_id,is_super_admin,subscription_tier,max_branches,has_realtime_access,has_unlimited_branches,realtime_enabled_at,subscription_notes,created_at,updated_at,deleted_at')
+          .select('id,email,password_hash,name,role,phone,phone_number,is_active,admin_id,created_by,branch_id,is_super_admin,subscription_tier,max_branches,has_realtime_access,has_unlimited_branches,realtime_enabled_at,subscription_notes,created_at,updated_at,deleted_at')
           .eq('email', sanitizedEmail)
           .is('deleted_at', null)
           .maybeSingle()
@@ -342,7 +342,7 @@ export const authenticateUser = async (email, password) => {
             console.log('🔄 Fetching latest subscription data from Supabase...')
             const { data: freshUserData, error: refreshError } = await supabase
               .from('users')
-              .select('id,email,name,role,is_active,admin_id,created_by,branch_id,is_super_admin,subscription_tier,max_branches,has_realtime_access,has_unlimited_branches,realtime_enabled_at,subscription_notes')
+              .select('id,email,name,role,phone,phone_number,is_active,admin_id,created_by,branch_id,is_super_admin,subscription_tier,max_branches,has_realtime_access,has_unlimited_branches,realtime_enabled_at,subscription_notes')
               .eq('id', supabaseUser.id)
               .single()
 
@@ -363,6 +363,8 @@ export const authenticateUser = async (email, password) => {
               supabaseUser.has_unlimited_branches = freshUserData.has_unlimited_branches
               supabaseUser.realtime_enabled_at = freshUserData.realtime_enabled_at
               supabaseUser.subscription_notes = freshUserData.subscription_notes
+              supabaseUser.phone = freshUserData.phone
+              supabaseUser.phone_number = freshUserData.phone_number
             }
             
             // Cache user to local storage for offline access
@@ -411,6 +413,8 @@ export const authenticateUser = async (email, password) => {
                 email: supabaseUser.email,
                 role: supabaseUser.role,
                 name: supabaseUser.name,
+                phone: supabaseUser.phone || null,
+                phone_number: supabaseUser.phone_number || supabaseUser.phone || null,
                 admin_id: supabaseUser.admin_id,
                 createdBy: supabaseUser.created_by,
                 branchId: supabaseUser.branch_id || null,
@@ -903,7 +907,7 @@ export const refreshUserSession = async (userId) => {
     // Fetch latest user data from Supabase
     const { data: freshUser, error } = await supabase
       .from('users')
-      .select('id,email,name,role,is_active,admin_id,created_by,branch_id,is_super_admin,subscription_tier,max_branches,has_realtime_access,has_unlimited_branches,realtime_enabled_at,subscription_notes,created_at,updated_at,deleted_at')
+      .select('id,email,name,role,phone,phone_number,is_active,admin_id,created_by,branch_id,is_super_admin,subscription_tier,max_branches,has_realtime_access,has_unlimited_branches,realtime_enabled_at,subscription_notes,created_at,updated_at,deleted_at')
       .eq('id', userId)
       .is('deleted_at', null)
       .single()
@@ -918,6 +922,8 @@ export const refreshUserSession = async (userId) => {
       id: freshUser.id,
       email: freshUser.email,
       name: freshUser.name,
+      phone: freshUser.phone || null,
+      phone_number: freshUser.phone_number || freshUser.phone || null,
       role: freshUser.role,
       isActive: freshUser.is_active,
       admin_id: freshUser.admin_id,
@@ -1330,6 +1336,114 @@ export const deleteUser = async (userId, adminId) => {
   } catch (error) {
     console.error('Error deleting user:', error)
     return { success: false, error: 'Failed to delete user' }
+  }
+}
+
+/**
+ * Update current user's own profile
+ * Allows users to update their own information (name, phone)
+ * @param {string} userId - The user's ID
+ * @param {object} profileData - Object containing profile fields to update
+ * @returns {Promise<{success: boolean, error?: string}>}
+ */
+export const updateUserProfile = async (userId, profileData) => {
+  try {
+    if (!userId) {
+      return { success: false, error: 'User ID is required' }
+    }
+
+    // Validate phone number format if provided (Kenyan format)
+    if (profileData.phone_number) {
+      const phone = profileData.phone_number.trim()
+      // Accept formats: 254XXXXXXXXX, +254XXXXXXXXX, 07XXXXXXXX, 7XXXXXXXX
+      const phoneRegex = /^(\+?254|0)?([17]\d{8})$/
+      if (!phoneRegex.test(phone)) {
+        return { success: false, error: 'Invalid phone number. Use format: 254XXXXXXXXX or 07XXXXXXXX' }
+      }
+      // Normalize to 254XXXXXXXXX format
+      const match = phone.match(phoneRegex)
+      if (match) {
+        profileData.phone_number = '254' + match[2]
+      }
+    }
+
+    // Get users from storage
+    const users = await getUsersFromStorage()
+    const userIndex = users.findIndex(u => u.id === userId)
+    
+    if (userIndex === -1) {
+      return { success: false, error: 'User not found' }
+    }
+
+    // Update local storage
+    if (profileData.name) {
+      users[userIndex].name = profileData.name.trim()
+    }
+    if (profileData.phone_number) {
+      users[userIndex].phone = profileData.phone_number
+    }
+    
+    users[userIndex].updatedAt = new Date().toISOString()
+    await saveUsersToStorage(users)
+
+    // Keep active session in sync so profile fields survive page refresh.
+    const existingSession = loadSession()
+    if (existingSession?.user?.id === userId) {
+      if (profileData.name) {
+        existingSession.user.name = profileData.name.trim()
+      }
+      if (profileData.phone_number) {
+        existingSession.user.phone = profileData.phone_number
+        existingSession.user.phone_number = profileData.phone_number
+      }
+      existingSession.timestamp = new Date().toISOString()
+      localStorage.setItem('pos-user-session', JSON.stringify(existingSession))
+    }
+
+    // Try to update in Supabase if online
+    if (isSupabaseConfigured() && isOnline()) {
+      try {
+        const supabaseData = {
+          updated_at: users[userIndex].updatedAt
+        }
+        
+        if (profileData.name) {
+          supabaseData.name = profileData.name.trim()
+        }
+        if (profileData.phone_number) {
+          supabaseData.phone = profileData.phone_number
+        }
+        
+        console.log('📤 Updating Supabase with:', supabaseData)
+        console.log('🔑 User ID:', userId)
+        
+        const { data, error: supabaseError } = await supabase
+          .from('users')
+          .update(supabaseData)
+          .eq('id', userId)
+          .select()
+        
+        if (supabaseError) {
+          console.error('❌ Supabase update error:', supabaseError)
+          console.error('Error code:', supabaseError.code)
+          console.error('Error message:', supabaseError.message)
+          console.error('Error details:', supabaseError.details)
+          console.warn('⚠️ Could not update profile in Supabase:', supabaseError.message)
+          // Don't fail - local storage update succeeded
+        } else {
+          console.log('✅ Profile updated in Supabase')
+          console.log('📊 Updated data:', data)
+        }
+      } catch (err) {
+        console.error('⚠️ Exception updating profile in Supabase:', err)
+        // Don't fail - local storage update succeeded
+      }
+    }
+    
+    return { success: true, message: 'Profile updated successfully' }
+  } catch (error) {
+    console.error('Error updating profile:', error)
+    return { success: false, error: 'Failed to update profile' }
   }
 }
 

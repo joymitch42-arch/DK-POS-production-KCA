@@ -46,6 +46,8 @@ export const isSupabaseConfigured = () => {
   return Boolean(supabaseUrl && supabaseAnonKey)
 }
 
+
+
 /**
  * Helper function to check online status
  */

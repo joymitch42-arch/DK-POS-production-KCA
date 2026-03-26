@@ -16,6 +16,9 @@ import { BUSINESS_INFO } from '../lib/settings'
 
 export default function ReportsPage({ currentUser }) {
   const { branches, selectedBranchId, isAdmin } = useBranchContext()
+  const getTransactionTimestamp = (transaction) => (
+    transaction?.timestamp || transaction?.createdAt || transaction?.created_at || null
+  )
   const [refreshTrigger, setRefreshTrigger] = useState(0) // Increment to force refresh
   const [reportData, setReportData] = useState({
     paymentMethodData: [],
@@ -304,7 +307,9 @@ export default function ReportsPage({ currentUser }) {
         const completedTransactions = filterCompletedTransactions(transactions)
         
         const filteredTransactions = completedTransactions.filter(t => {
-          const transDate = new Date(t.timestamp)
+          const transactionTimestamp = getTransactionTimestamp(t)
+          const transDate = new Date(transactionTimestamp)
+          if (!transactionTimestamp || Number.isNaN(transDate.getTime())) return false
           // Date range check (completed status already filtered by centralized utility)
           let dateMatch = transDate >= startDate && transDate <= endDate
           
@@ -335,7 +340,7 @@ export default function ReportsPage({ currentUser }) {
           
           // Apply simple date filter using business day boundary (if set)
           if (filterDate) {
-            if (!isInBusinessDay(t.timestamp, filterDate)) {
+            if (!isInBusinessDay(transactionTimestamp, filterDate)) {
               dateMatch = false
             }
           }
@@ -457,10 +462,12 @@ export default function ReportsPage({ currentUser }) {
         }
         
         filteredTransactions.forEach(t => {
-          const date = new Date(t.timestamp)
+          const transactionTimestamp = getTransactionTimestamp(t)
+          const date = new Date(transactionTimestamp)
+          if (!transactionTimestamp || Number.isNaN(date.getTime())) return
           if (date >= new Date(Date.now() - 7 * 24 * 60 * 60 * 1000)) {
             // Use the business day's calendar date for grouping
-            const businessDay = getBusinessDayForTimestamp(t.timestamp)
+            const businessDay = getBusinessDayForTimestamp(transactionTimestamp)
             const [y, m, d] = businessDay.split('-').map(Number)
             const businessDate = new Date(y, m - 1, d)
             const dayName = days[businessDate.getDay()]
@@ -475,7 +482,13 @@ export default function ReportsPage({ currentUser }) {
 
         // ─── Product Ranking: velocity + stock insights ───
         // Determine the date span of the filtered transactions
-        const txDates = filteredTransactions.map(t => new Date(t.timestamp).getTime()).filter(Boolean)
+        const txDates = filteredTransactions
+          .map(t => {
+            const transactionTimestamp = getTransactionTimestamp(t)
+            if (!transactionTimestamp) return NaN
+            return new Date(transactionTimestamp).getTime()
+          })
+          .filter(timeValue => Number.isFinite(timeValue))
         const periodDays = txDates.length >= 2
           ? Math.max(1, Math.ceil((Math.max(...txDates) - Math.min(...txDates)) / (1000 * 60 * 60 * 24)))
           : 1

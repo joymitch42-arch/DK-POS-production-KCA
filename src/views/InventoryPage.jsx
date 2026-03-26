@@ -10,7 +10,7 @@ import AddProductModal from "../components/AddProductModal"
 import StockAdjustmentModal from "../components/StockAdjustmentModal"
 import StockCountModal from "../components/StockCountModal"
 import Pagination from "../components/Pagination"
-import { hybridReadAllSharedData, hybridWriteAllSharedData } from "../lib/hybridStorage"
+import { hybridReadAllSharedData, hybridWriteAllSharedData, hybridDelete } from "../lib/hybridStorage"
 import { getAdminIdForStorage } from "../utils/auth"
 import { logActivity, ACTIVITY_TYPES } from "../utils/activityLog"
 import { useDebounce } from "../hooks/useDebounce"
@@ -62,10 +62,13 @@ export default function InventoryPage({ onInventoryChange, currentUser }) {
         console.error('❌ InventoryPage: Invalid adminId, cannot load inventory')
         return
       }
-      console.log(`🔍 InventoryPage: Loading inventory for user ${currentUser.name} (ID: ${userId}, Role: ${currentUser.role}, AdminId: ${adminId})`)
+      console.log(`🔍 InventoryPage: Loading inventory (Role: ${currentUser.role})`)
       
       const sharedData = await hybridReadAllSharedData(adminId)
       let inventoryData = sharedData.inventory || []
+      
+      // Filter out soft-deleted items (safety net — hybridReadAll should already filter)
+      inventoryData = inventoryData.filter(i => !i.deletedAt && !i.deleted_at)
       
       // Filter by branch based on user role
       // Admin: can see all or filter by selected branch
@@ -83,7 +86,7 @@ export default function InventoryPage({ onInventoryChange, currentUser }) {
         )
       }
       
-      console.log(`📦 InventoryPage: Loaded ${inventoryData.length} products for adminId: ${adminId}`)
+      console.log(`📦 InventoryPage: Loaded ${inventoryData.length} products`)
       
       setInventory(inventoryData)
       
@@ -114,7 +117,7 @@ export default function InventoryPage({ onInventoryChange, currentUser }) {
         isSavingRef.current = false
         return false
       }
-      console.log(`💾 InventoryPage: Saving ${updatedInventory.length} products for user ${currentUser.name} (AdminId: ${adminId})`)
+      console.log(`💾 InventoryPage: Saving ${updatedInventory.length} products`)
       
       // Read shared data INCLUDING deleted items to preserve them
       const sharedData = await hybridReadAllSharedData(adminId)
@@ -146,7 +149,7 @@ export default function InventoryPage({ onInventoryChange, currentUser }) {
         inventory: allItems
       }, adminId)
       
-      console.log(`✅ InventoryPage: Successfully saved inventory to adminId: ${adminId}`)
+      console.log(`✅ InventoryPage: Successfully saved inventory`)
       
       // Update local state immediately BEFORE clearing the lock
       setInventory(updatedInventory)
@@ -176,10 +179,15 @@ export default function InventoryPage({ onInventoryChange, currentUser }) {
     const unsubscribe = addChangeListener('inventory', (event) => {
       console.log('📦 Real-time inventory update:', event.eventType, event.data?.id)
       if (event.eventType === 'UPDATE' && event.data) {
-        // Surgical update - only update the changed item
-        setInventory(prev => prev.map(item => 
-          item.id === event.data.id ? { ...item, ...event.data } : item
-        ))
+        // If item was soft-deleted, remove it from UI
+        if (event.data.deletedAt || event.data.deleted_at) {
+          setInventory(prev => prev.filter(item => item.id !== event.data.id))
+        } else {
+          // Surgical update - only update the changed item
+          setInventory(prev => prev.map(item => 
+            item.id === event.data.id ? { ...item, ...event.data } : item
+          ))
+        }
       } else if (event.eventType === 'INSERT' && event.data) {
         // Add new item to top of list
         setInventory(prev => [event.data, ...prev.filter(i => i.id !== event.data.id)])
@@ -310,7 +318,7 @@ export default function InventoryPage({ onInventoryChange, currentUser }) {
       }
 
       const adminId = getAdminIdForStorage(currentUser)
-      console.log(`📊 InventoryPage: Saving stock adjustment for ${currentUser.name} (AdminId: ${adminId})`)
+      console.log(`📊 InventoryPage: Saving stock adjustment`)
       
       // Read current shared data
       const sharedData = await hybridReadAllSharedData(adminId)
@@ -324,6 +332,8 @@ export default function InventoryPage({ onInventoryChange, currentUser }) {
 
       // Add adjustment to history
       const stockAdjustments = sharedData.stockAdjustments || []
+      // ✅ FIX: Add branchId to stock adjustment for proper branch filtering
+      adjustment.branchId = currentUser?.branchId || selectedBranchId || null
       stockAdjustments.push(adjustment)
 
       // Save everything to shared storage
@@ -391,21 +401,19 @@ export default function InventoryPage({ onInventoryChange, currentUser }) {
   const handleDeleteProduct = async (productId) => {
     const product = inventory.find(item => item.id === productId)
     if (!product) {
-      console.error(`❌ Product ${productId} not found`)
+      console.error(`❌ Product not found for deletion`)
       return
     }
     
-    // Mark product as deleted (soft delete)
-    const updatedInventory = inventory.map(item => 
-      item.id === productId
-        ? { ...item, deletedAt: new Date().toISOString(), deletedBy: currentUser?.id }
-        : item
-    )
+    console.log(`🗑️ InventoryPage: Soft deleting product`)
     
-    console.log(`🗑️ InventoryPage: Soft deleting product ${productId} (${product.name})`)
-    const saved = await saveInventory(updatedInventory)
-    
-    if (saved) {
+    try {
+      // Use hybridDelete for direct Supabase soft-delete
+      await hybridDelete('inventory', productId)
+      
+      // Update local state immediately — remove from UI
+      const updatedInventory = inventory.filter(item => item.id !== productId)
+      setInventory(updatedInventory)
       setShowEditModal(false)
       
       // Log activity
@@ -420,16 +428,11 @@ export default function InventoryPage({ onInventoryChange, currentUser }) {
         currentUser
       )
       
-      console.log(`✅ InventoryPage: Product ${productId} deleted successfully`)
-      
-      // Force a fresh load after short delay to ensure consistency
-      setTimeout(() => {
-        loadInventory()
-      }, 200)
+      console.log(`✅ InventoryPage: Product deleted successfully`)
       
       alert(`Product "${product.name}" has been deleted successfully`)
-    } else {
-      console.error(`❌ Failed to delete product ${productId}`)
+    } catch (error) {
+      console.error(`❌ Failed to delete product:`, error)
       alert('Failed to delete product. Please try again.')
     }
   }
@@ -734,10 +737,10 @@ export default function InventoryPage({ onInventoryChange, currentUser }) {
 
         <InventoryTable 
           items={paginatedInventory} 
-          onEdit={isAdmin ? handleEditClick : undefined} 
+          onEdit={canEdit ? handleEditClick : undefined} 
           onBarcode={handleBarcodeClick}
-          onAdjust={isAdmin ? handleAdjustmentClick : undefined}
-          readOnly={!isAdmin}
+          onAdjust={canEdit ? handleAdjustmentClick : undefined}
+          readOnly={!canEdit}
         />
 
         {/* Pagination */}
@@ -756,7 +759,7 @@ export default function InventoryPage({ onInventoryChange, currentUser }) {
         <BarcodeModal product={selectedProduct} onClose={() => setShowBarcodeModal(false)} />
       )}
 
-      {isAdmin && showEditModal && selectedProduct && (
+      {canEdit && showEditModal && selectedProduct && (
         <EditProductModal
           product={selectedProduct}
           onSave={handleSaveProduct}
@@ -766,7 +769,7 @@ export default function InventoryPage({ onInventoryChange, currentUser }) {
         />
       )}
 
-      {isAdmin && showAdjustmentModal && selectedProduct && (
+      {canEdit && showAdjustmentModal && selectedProduct && (
         <StockAdjustmentModal
           product={selectedProduct}
           currentUser={currentUser}

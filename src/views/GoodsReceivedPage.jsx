@@ -48,12 +48,12 @@ export default function GoodsReceivedPage({ currentUser }) {
         // Non-admin users see their branch + shared items
         grnData = grnData.filter(grn => !grn.branchId || grn.branchId === currentUser.branchId)
         poData = poData.filter(po => !po.branchId || po.branchId === currentUser.branchId)
-        console.log(`🏪 Filtered to ${grnData.length} GRNs for branch: ${currentUser.branchId}`)
+        console.log(`🏪 Filtered to ${grnData.length} GRNs for user branch`)
       } else if (isAdmin && selectedBranchId) {
         // Admin with branch filter - include shared items
         grnData = grnData.filter(grn => !grn.branchId || grn.branchId === selectedBranchId)
         poData = poData.filter(po => !po.branchId || po.branchId === selectedBranchId)
-        console.log(`🏪 Admin filtered to ${grnData.length} GRNs for branch: ${selectedBranchId}`)
+        console.log(`🏪 Admin filtered to ${grnData.length} GRNs for selected branch`)
       }
       
       setGrns(grnData)
@@ -233,6 +233,8 @@ export default function GoodsReceivedPage({ currentUser }) {
       // Get PO number
       const po = (sharedData.purchaseOrders || []).find(p => p.id === newGRN.poId)
       const poNumber = po?.poNumber || "N/A"
+      // ✅ FIX: Use PO branchId for expense consistency
+      const poBranchId = po?.branchId || newGRN.branchId || currentUser?.branchId || selectedBranchId || null
       
       // Create expense entry for goods received from supplier (debt/credit purchase) - user-specific
       const expenses = userData.expenses || []
@@ -242,10 +244,14 @@ export default function GoodsReceivedPage({ currentUser }) {
         category: 'Supplier Purchase',
         amount: totalCost,
         date: new Date().toISOString(),
+        expenseDate: new Date().toISOString().split('T')[0], // ✅ FIX: Supabase column name
         paymentMethod: 'credit', // Indicates this is a credit purchase/debt
         notes: `Purchase Order: ${poNumber}. Items: ${newGRN.items.map(i => i.productName).join(', ')}`,
         linkedGRN: newGRN.id,
-        linkedSupplier: newGRN.supplierId
+        linkedSupplier: newGRN.supplierId,
+        branchId: poBranchId,
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString()
       }
       const updatedExpenses = [...expenses, newExpense]
       
@@ -273,6 +279,7 @@ export default function GoodsReceivedPage({ currentUser }) {
             sellingPrice: item.sellingPrice || item.unitPrice * 1.3,
             price: item.sellingPrice || item.unitPrice * 1.3,
             barcode: generatedBarcode,
+            branchId: newGRN.branchId || currentUser?.branchId || selectedBranchId || null,
           })
         }
       })
@@ -356,7 +363,7 @@ export default function GoodsReceivedPage({ currentUser }) {
       purchaseOrderId: newGRN.poId, // Supabase column name
       receivedDate: new Date().toISOString().split('T')[0], // Date format for Supabase
       receivedBy: createUserSnapshot(currentUser),
-      branchId: currentUser?.branchId || selectedBranchId || null
+      branchId: linkedPO.branchId || currentUser?.branchId || selectedBranchId || null // ✅ FIX: Inherit from PO
     }
     await saveGRN(grnToAdd)
     setShowCreateModal(false)
@@ -545,6 +552,7 @@ function CreateGRNModal({ purchaseOrders, suppliers, onClose, onCreate }) {
   const [selectedPOId, setSelectedPOId] = useState("")
   const [receivedItems, setReceivedItems] = useState([])
   const [notes, setNotes] = useState("")
+  const [isSubmitting, setIsSubmitting] = useState(false)
 
   const selectedPO = purchaseOrders.find(po => po.id === selectedPOId)
 
@@ -574,8 +582,9 @@ function CreateGRNModal({ purchaseOrders, suppliers, onClose, onCreate }) {
     ))
   }
 
-  const handleSubmit = (e) => {
+  const handleSubmit = async (e) => {
     e.preventDefault()
+    if (isSubmitting) return
     if (!selectedPOId) {
       toast.error("Please select a purchase order")
       return
@@ -587,11 +596,17 @@ function CreateGRNModal({ purchaseOrders, suppliers, onClose, onCreate }) {
       return
     }
 
-    onCreate({
-      poId: selectedPOId,
-      items: receivedItems.filter(item => item.receivedQuantity > 0),
-      notes
-    })
+    setIsSubmitting(true)
+    try {
+      await onCreate({
+        poId: selectedPOId,
+        items: receivedItems.filter(item => item.receivedQuantity > 0),
+        notes
+      })
+    } catch (error) {
+      console.error('Failed to create GRN:', error)
+      setIsSubmitting(false)
+    }
   }
 
   const calculateTotal = () => {
@@ -714,15 +729,17 @@ function CreateGRNModal({ purchaseOrders, suppliers, onClose, onCreate }) {
             <button
               type="button"
               onClick={onClose}
-              className="px-6 py-2.5 bg-secondary hover:bg-secondary/90 text-secondary-foreground rounded-lg font-semibold transition-colors"
+              disabled={isSubmitting}
+              className="px-6 py-2.5 bg-secondary hover:bg-secondary/90 text-secondary-foreground rounded-lg font-semibold transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
             >
               Cancel
             </button>
             <button
               type="submit"
-              className="px-6 py-2.5 bg-primary hover:bg-primary/90 text-primary-foreground rounded-lg font-semibold transition-colors"
+              disabled={isSubmitting}
+              className="px-6 py-2.5 bg-primary hover:bg-primary/90 text-primary-foreground rounded-lg font-semibold transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
             >
-              Record GRN
+              {isSubmitting ? 'Recording...' : 'Record GRN'}
             </button>
           </div>
         </form>

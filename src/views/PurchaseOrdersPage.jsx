@@ -3,7 +3,7 @@
 import { useState, useEffect, useRef } from "react"
 import { Plus, Minus } from "lucide-react"
 import TopBar from "../components/TopBar"
-import { readSharedData, writeSharedData } from "../utils/storage"
+import { readData, writeData, readSharedData, writeSharedData } from "../utils/storage"
 import { getAdminIdForStorage } from "../utils/auth"
 import { createUserSnapshot } from "../utils/userTracking"
 import { useBranchContext } from "../contexts/BranchContext"
@@ -46,6 +46,62 @@ export default function PurchaseOrdersPage({ currentUser, onInventoryChange }) {
   const isInitialMount = useRef(true)
   const isLoadingData = useRef(false)
   const lastModifiedPOId = useRef(null) // FIX #3: Track which PO was modified
+  const pendingLocalPOIdsRef = useRef(new Set()) // Prevent background refresh from dropping just-created/updated POs
+  // Refs to hold latest values for listeners registered once on mount
+  const currentUserRef = useRef(currentUser)
+  const selectedBranchIdRef = useRef(selectedBranchId)
+  // Keep refs current on every render (no listener re-registration needed)
+  useEffect(() => {
+    currentUserRef.current = currentUser
+    selectedBranchIdRef.current = selectedBranchId
+  }, [currentUser, selectedBranchId])
+
+  const getPOUpdateTimestamp = (po) => {
+    if (!po) return 0
+    const ts = po.updatedAt || po.receivedAt || po.createdAt || po.orderDate
+    if (!ts) return 0
+    const parsed = new Date(ts).getTime()
+    return Number.isFinite(parsed) ? parsed : 0
+  }
+
+  const mergePurchaseOrdersSafely = (prevPOs, incomingPOs) => {
+    const prevById = new Map(prevPOs.map(po => [po.id, po]))
+    const incomingById = new Map(incomingPOs.map(po => [po.id, po]))
+    const pendingIds = pendingLocalPOIdsRef.current
+
+    const merged = incomingPOs.map(incoming => {
+      const local = prevById.get(incoming.id)
+      if (!local) return incoming
+
+      const isPending = pendingIds.has(incoming.id)
+      const localTs = getPOUpdateTimestamp(local)
+      const incomingTs = getPOUpdateTimestamp(incoming)
+
+      // If this PO was just changed locally, never allow older incoming snapshots to roll it back.
+      if (isPending && localTs > incomingTs) {
+        return {
+          ...incoming,
+          ...local,
+          items: local.items || incoming.items || []
+        }
+      }
+
+      return {
+        ...local,
+        ...incoming,
+        items: incoming.items || local.items || []
+      }
+    })
+
+    // Keep pending local POs that are still missing from incoming snapshot (eventual consistency window).
+    for (const local of prevPOs) {
+      if (pendingIds.has(local.id) && !incomingById.has(local.id)) {
+        merged.unshift(local)
+      }
+    }
+
+    return merged
+  }
 
   // Load data from storage
   const loadData = async (force = false) => {
@@ -65,12 +121,12 @@ export default function PurchaseOrdersPage({ currentUser, onInventoryChange }) {
 
       // Load shared data (purchase orders, suppliers, and inventory)
       const adminId = getAdminIdForStorage(currentUser)
-      console.log(`🔍 PurchaseOrdersPage: Loading data for user ${currentUser.name} (ID: ${userId}, Role: ${currentUser.role}, AdminId: ${adminId})`)
+      console.log(`🔍 PurchaseOrdersPage: Loading data (Role: ${currentUser.role})`)
       
       const sharedData = await readSharedData(adminId)
       let poData = sharedData.purchaseOrders || []
       const totalCount = poData.length
-      console.log(`📦 PurchaseOrdersPage: Loaded ${totalCount} purchase orders for adminId: ${adminId}`)
+      console.log(`📦 PurchaseOrdersPage: Loaded ${totalCount} purchase orders`)
       
       // Filter by branch based on user role
       // Admin: can see all or filter by selected branch
@@ -78,11 +134,11 @@ export default function PurchaseOrdersPage({ currentUser, onInventoryChange }) {
       if (isManager || currentUser?.role === 'cashier') {
         // Non-admin users see their branch + shared POs
         poData = poData.filter(po => !po.branchId || po.branchId === currentUser.branchId)
-        console.log(`🏪 Filtered to ${poData.length} POs for branch: ${currentUser.branchId}`)
+        console.log(`🏪 Filtered to ${poData.length} POs for user branch`)
       } else if (isAdmin && selectedBranchId) {
         // Admin with branch filter - include shared POs
         poData = poData.filter(po => !po.branchId || po.branchId === selectedBranchId)
-        console.log(`🏪 Admin filtered to ${poData.length} POs for branch: ${selectedBranchId}`)
+        console.log(`🏪 Admin filtered to ${poData.length} POs for selected branch`)
       }
       
       // Debug: Log PO statuses
@@ -104,19 +160,24 @@ export default function PurchaseOrdersPage({ currentUser, onInventoryChange }) {
     }
   }
 
+  // Effect 1: data loading — runs on initial mount and when user/branch changes
   useEffect(() => {
-    // FIX #1: Only load once on initial mount, skip on dependency changes
     if (isInitialMount.current) {
       isInitialMount.current = false
       loadData()
     } else {
       console.log('⏩ Skipping loadData - dependency change after mount')
     }
-    
+  }, [currentUser, selectedBranchId])
+
+  // Effect 2: register all real-time listeners ONCE on mount (empty deps prevents duplicate registration)
+  // Handlers use currentUserRef/selectedBranchIdRef to always have fresh values without re-registering
+  useEffect(() => {
     // Real-time listener for purchase orders - surgical updates
     // IMPORTANT: Preserve items since they're in a separate table and not included in real-time events
     const unsubscribePO = addChangeListener('purchase_orders', (event) => {
       if (event.eventType === 'UPDATE' && event.data) {
+        pendingLocalPOIdsRef.current.delete(event.data.id)
         setPurchaseOrders(prev => {
           const existingPO = prev.find(po => po.id === event.data.id)
           if (!existingPO) return prev // PO not found locally
@@ -147,6 +208,7 @@ export default function PurchaseOrdersPage({ currentUser, onInventoryChange }) {
           })
         })
       } else if (event.eventType === 'INSERT' && event.data) {
+        pendingLocalPOIdsRef.current.delete(event.data.id)
         setPurchaseOrders(prev => {
           // Check if we already have this PO locally (with items)
           const existingPO = prev.find(p => p.id === event.data.id)
@@ -167,6 +229,7 @@ export default function PurchaseOrdersPage({ currentUser, onInventoryChange }) {
           return [event.data, ...prev]
         })
       } else if (event.eventType === 'DELETE' && event.data?.id) {
+        pendingLocalPOIdsRef.current.delete(event.data.id)
         setPurchaseOrders(prev => prev.filter(po => po.id !== event.data.id))
       }
     })
@@ -177,15 +240,20 @@ export default function PurchaseOrdersPage({ currentUser, onInventoryChange }) {
       const { data, source } = event.detail || {}
       if (source !== 'background-cache' || !data?.purchaseOrders) return
 
+      const cu = currentUserRef.current
+      const sbId = selectedBranchIdRef.current
+      const isManagerCurrent = checkIsManager(cu)
+      const isAdminCurrent = checkIsAdmin(cu)
+
       let poData = data.purchaseOrders
-      if (isManager || currentUser?.role === 'cashier') {
-        poData = poData.filter(po => !po.branchId || po.branchId === currentUser.branchId)
-      } else if (isAdmin && selectedBranchId) {
-        poData = poData.filter(po => !po.branchId || po.branchId === selectedBranchId)
+      if (isManagerCurrent || cu?.role === 'cashier') {
+        poData = poData.filter(po => !po.branchId || po.branchId === cu.branchId)
+      } else if (isAdminCurrent && sbId) {
+        poData = poData.filter(po => !po.branchId || po.branchId === sbId)
       }
 
       console.log(`📦 PO storageRefresh: Updating with ${poData.length} POs from background cache`)
-      setPurchaseOrders(poData)
+      setPurchaseOrders(prev => mergePurchaseOrdersSafely(prev, poData))
       if (data.suppliers) setSuppliers(data.suppliers)
       if (data.inventory) setInventory(data.inventory)
     }
@@ -200,15 +268,20 @@ export default function PurchaseOrdersPage({ currentUser, onInventoryChange }) {
       const { storeName, data: freshData, source } = event.detail || {}
       if (source !== 'supabase-background' || !freshData) return
 
+      const cu = currentUserRef.current
+      const sbId = selectedBranchIdRef.current
+      const isManagerCurrent = checkIsManager(cu)
+      const isAdminCurrent = checkIsAdmin(cu)
+
       if (storeName === 'purchaseOrders') {
         let poData = freshData
-        if (isManager || currentUser?.role === 'cashier') {
-          poData = poData.filter(po => !po.branchId || po.branchId === currentUser.branchId)
-        } else if (isAdmin && selectedBranchId) {
-          poData = poData.filter(po => !po.branchId || po.branchId === selectedBranchId)
+        if (isManagerCurrent || cu?.role === 'cashier') {
+          poData = poData.filter(po => !po.branchId || po.branchId === cu.branchId)
+        } else if (isAdminCurrent && sbId) {
+          poData = poData.filter(po => !po.branchId || po.branchId === sbId)
         }
         console.log(`📦 PO dataRefresh: Updating with ${poData.length} fresh POs from Supabase`)
-        setPurchaseOrders(poData)
+        setPurchaseOrders(prev => mergePurchaseOrdersSafely(prev, poData))
       } else if (storeName === 'suppliers') {
         setSuppliers(freshData)
       } else if (storeName === 'inventory') {
@@ -290,7 +363,7 @@ export default function PurchaseOrdersPage({ currentUser, onInventoryChange }) {
       window.removeEventListener('storageRefresh', handleStorageRefresh)
       window.removeEventListener('dataRefresh', handleDataRefresh)
     }
-  }, [currentUser, selectedBranchId])
+  }, []) // Empty deps: register listeners ONCE — refs keep values current
 
   // Save purchase orders to storage
   const savePurchaseOrders = async (updatedPOs, changedPOId = null) => {
@@ -299,7 +372,7 @@ export default function PurchaseOrdersPage({ currentUser, onInventoryChange }) {
       if (!userId) return
 
       const adminId = getAdminIdForStorage(currentUser)
-      console.log(`💾 PurchaseOrdersPage: Saving ${updatedPOs.length} purchase orders for user ${currentUser.name} (AdminId: ${adminId})`)
+      console.log(`💾 PurchaseOrdersPage: Saving ${updatedPOs.length} purchase orders`)
       
       const sharedData = await readSharedData(adminId)
       // FIX #1: Only sync purchaseOrders to Supabase (not all 9 stores)
@@ -313,7 +386,7 @@ export default function PurchaseOrdersPage({ currentUser, onInventoryChange }) {
       })
       // Note: setPurchaseOrders is now called by the caller, not here
       
-      console.log(`✅ PurchaseOrdersPage: Successfully saved purchase orders to adminId: ${adminId}`)
+      console.log(`✅ PurchaseOrdersPage: Successfully saved purchase orders`)
     } catch (error) {
       console.error("Error saving purchase orders:", error)
     }
@@ -353,18 +426,32 @@ export default function PurchaseOrdersPage({ currentUser, onInventoryChange }) {
     }
     
     const updatedPOs = [...purchaseOrders, poToAdd]
-    
-    // FIX #6: Update state IMMEDIATELY before save for instant UI feedback
+
+    // Optimistic update: show new PO immediately without waiting for real-time event
+    pendingLocalPOIdsRef.current.add(newId)
     setPurchaseOrders(updatedPOs)
-    
-    // Then save to storage (async, non-blocking)
-    await savePurchaseOrders(updatedPOs, newId) // FIX #3: Track modified PO
     setShowCreateModal(false)
+    // Save in background
+    await savePurchaseOrders(updatedPOs, newId) // FIX #3: Track modified PO
   }
 
+  // Synchronous ref guard (prevents race condition on rapid clicks)
+  const isUpdatingPOStatusRef = useRef(false)
+  // State for button visual feedback (causes re-render to actually disable button)
+  const [isUpdatingPOStatus, setIsUpdatingPOStatus] = useState(false)
+
   const handleUpdatePOStatus = async (poId, newStatus) => {
-    const userSnapshot = createUserSnapshot(currentUser)
-    const timestamp = new Date().toISOString()
+    // Synchronous guard: prevents double-fire even before React re-renders
+    if (isUpdatingPOStatusRef.current) {
+      console.warn(`⚠️ Ignoring duplicate status update for PO ${poId} → ${newStatus}`)
+      return
+    }
+    isUpdatingPOStatusRef.current = true
+    setIsUpdatingPOStatus(true)
+
+    try {
+      const userSnapshot = createUserSnapshot(currentUser)
+      const timestamp = new Date().toISOString()
     
     // Create status change record
     const statusChange = {
@@ -404,20 +491,41 @@ export default function PurchaseOrdersPage({ currentUser, onInventoryChange }) {
 
         // Update inventory for all items in the PO
         po.items.forEach(item => {
-          const inventoryIndex = updatedInventory.findIndex(p => p.id === item.productId)
+          // Match by product ID first, then SKU, then product name (last resort)
+          let inventoryIndex = updatedInventory.findIndex(p => p.id === item.productId)
+          if (inventoryIndex === -1 && item.sku) {
+            inventoryIndex = updatedInventory.findIndex(p => p.sku && p.sku === item.sku)
+          }
+          if (inventoryIndex === -1 && item.productName) {
+            inventoryIndex = updatedInventory.findIndex(p => p.name && p.name.toLowerCase() === item.productName.toLowerCase())
+          }
           if (inventoryIndex !== -1) {
             // Update existing product quantity
             updatedInventory[inventoryIndex].quantity += item.quantity
-          } else if (item.isNewProduct) {
-            // Add new product to inventory
+            // Update cost/selling price if provided
+            if (item.costPrice || item.unitPrice) {
+              updatedInventory[inventoryIndex].costPrice = item.costPrice || item.unitPrice
+            }
+            if (item.sellingPrice) {
+              updatedInventory[inventoryIndex].sellingPrice = item.sellingPrice
+              updatedInventory[inventoryIndex].price = item.sellingPrice
+            }
+            // Ensure existing inventory item has correct branchId
+            if (!updatedInventory[inventoryIndex].branchId && po.branchId) {
+              updatedInventory[inventoryIndex].branchId = po.branchId
+            }
+          } else {
+            // Product not found in inventory by ID or SKU — add as new
             const barcodeTimestamp = Date.now().toString().slice(-8)
             const random = Math.floor(Math.random() * 1000).toString().padStart(3, '0')
             const generatedBarcode = `${barcodeTimestamp}${random}`
+            // Generate SKU if not provided — DB requires NOT NULL + UNIQUE
+            const generatedSKU = item.sku || `PROD-${item.productName?.replace(/[^a-zA-Z0-9]/g, '').slice(0, 6).toUpperCase() || 'NEW'}${Date.now().toString(36).toUpperCase().slice(-4)}`
             
             updatedInventory.push({
               id: crypto.randomUUID(),
               name: item.productName,
-              sku: item.sku,
+              sku: generatedSKU,
               category: item.category || "Other",
               quantity: item.quantity,
               reorderLevel: 10,
@@ -425,12 +533,15 @@ export default function PurchaseOrdersPage({ currentUser, onInventoryChange }) {
               sellingPrice: item.sellingPrice || item.unitPrice * 1.3,
               price: item.sellingPrice || item.unitPrice * 1.3,
               barcode: generatedBarcode,
+              branchId: po.branchId || currentUser?.branchId || selectedBranchId || null,
             })
           }
         })
 
         // ✅ FIX: Auto-create GRN when marking PO as received
         const grnNumber = `GRN-${Date.now().toString().slice(-5)}`
+        // ✅ FIX: GRN branchId must match PO branchId for consistency
+        const poBranchId = po.branchId || currentUser?.branchId || selectedBranchId || null
         const newGRN = {
           id: crypto.randomUUID(),
           grnNumber,
@@ -451,7 +562,7 @@ export default function PurchaseOrdersPage({ currentUser, onInventoryChange }) {
             category: item.category
           })),
           receivedBy: userSnapshot,
-          branchId: currentUser?.branchId || selectedBranchId || null,
+          branchId: poBranchId, // ✅ FIX: Inherit from PO, not from currentUser independently
           notes: `Auto-created from PO ${po.poNumber}. By: ${userSnapshot.name} (${userSnapshot.role})`,
           createdAt: timestamp,
           updatedAt: timestamp
@@ -480,6 +591,7 @@ export default function PurchaseOrdersPage({ currentUser, onInventoryChange }) {
           notes: `Purchase Order: ${po.poNumber}. Items: ${po.items.map(i => i.productName).join(', ')}`,
           linkedGRN: newGRN.id,
           linkedSupplier: po.supplierId,
+          branchId: poBranchId, // ✅ FIX: Match PO/GRN branchId
           createdAt: timestamp,
           updatedAt: timestamp
         }
@@ -511,23 +623,23 @@ export default function PurchaseOrdersPage({ currentUser, onInventoryChange }) {
         }
         
         console.log(`💾 Saving: ${dataToSave.purchaseOrders.length} POs, ${dataToSave.goodsReceivedNotes.length} GRNs, ${dataToSave.inventory.length} inventory items`)
-        
-        // FIX #6: Update state IMMEDIATELY before save for instant UI feedback
+
+        // Optimistic update: show PO as received and inventory updated immediately
+        pendingLocalPOIdsRef.current.add(poId)
         setPurchaseOrders(updatedPOs)
-        if (onInventoryChange) {
-          onInventoryChange(updatedInventory)
-        }
+        setInventory(updatedInventory)
         
-        // Then save to storage (async, non-blocking)
+        // Save to storage - storageRefresh event will update UI
         // FIX #3: Store modified PO ID for selective background sync
         lastModifiedPOId.current = poId
         // FIX #1: Only sync changed stores to Supabase (POs, GRNs, inventory, expenses)
         // This avoids re-syncing transactions, suppliers, customers, etc.
         // FIX: Pass changedIds so syncToSupabase only upserts the specific records that changed
         // This eliminates write amplification (15 PO upserts → 1, 60+ real-time events → ~4)
+        const originalMap = new Map((sharedData.inventory || []).map(i => [i.id, i]))
         const changedInventoryIds = updatedInventory
-          .filter((item, idx) => {
-            const original = sharedData.inventory?.[idx]
+          .filter(item => {
+            const original = originalMap.get(item.id)
             return !original || item.quantity !== original.quantity
           })
           .map(item => item.id)
@@ -545,7 +657,25 @@ export default function PurchaseOrdersPage({ currentUser, onInventoryChange }) {
           throw new Error('Failed to save data to storage')
         }
         
+        // ✅ FIX: Also write expense to user-specific storage so it shows in ExpensesPage
+        // ExpensesPage reads from readData(userId).expenses, not sharedData.expenses
+        try {
+          const userData = await readData(userId)
+          const userExpenses = userData.expenses || []
+          await writeData({
+            ...userData,
+            expenses: [...userExpenses, newExpense]
+          }, userId)
+        } catch (expError) {
+          console.error('Failed to write expense to user storage:', expError)
+        }
+        
         console.log(`✅ PurchaseOrdersPage: Successfully created GRN and updated inventory for PO ${po.poNumber}`)
+
+        // Notify parent of inventory change so other views pick it up immediately
+        if (onInventoryChange) {
+          onInventoryChange(updatedInventory)
+        }
 
         toast.success('Purchase Order marked as received!', {
           description: `GRN ${grnNumber} created • Inventory updated • Expense recorded • By: ${userSnapshot.name}`
@@ -568,11 +698,18 @@ export default function PurchaseOrdersPage({ currentUser, onInventoryChange }) {
         } : po
       )
       
-      // FIX #6: Update local state IMMEDIATELY before save for instant UI feedback
+      // Optimistic update: show status change immediately without waiting for real-time event
+      pendingLocalPOIdsRef.current.add(poId)
       setPurchaseOrders(updatedPOs)
-      
-      // Then save to storage (async, non-blocking)
+      // Save to storage
       await savePurchaseOrders(updatedPOs, poId) // FIX #3: Track modified PO
+      
+      const statusLabel = newStatus === 'ordered' ? 'confirmed' : newStatus
+      toast.success(`Purchase Order ${statusLabel} successfully`)
+    }
+    } finally {
+      isUpdatingPOStatusRef.current = false
+      setIsUpdatingPOStatus(false)
     }
   }
 
@@ -611,14 +748,16 @@ export default function PurchaseOrdersPage({ currentUser, onInventoryChange }) {
           >
             🔄 Refresh
           </button>,
-          <button
-            key="create"
-            onClick={() => setShowCreateModal(true)}
-            className="px-6 py-2.5 bg-[#8B6F47] hover:bg-[#6B5D52] text-white rounded-lg font-semibold transition-colors shadow-md hover:shadow-lg flex items-center gap-2"
-          >
-            <Plus className="w-4 h-4 text-white" />
-            Create PO
-          </button>
+          ...(canCreatePO ? [
+            <button
+              key="create"
+              onClick={() => setShowCreateModal(true)}
+              className="px-6 py-2.5 bg-[#8B6F47] hover:bg-[#6B5D52] text-white rounded-lg font-semibold transition-colors shadow-md hover:shadow-lg flex items-center gap-2"
+            >
+              <Plus className="w-4 h-4 text-white" />
+              Create PO
+            </button>
+          ] : []),
         ]}
       />
 
@@ -682,12 +821,14 @@ export default function PurchaseOrdersPage({ currentUser, onInventoryChange }) {
             <p className="text-muted-foreground text-lg">
               {filterStatus === "all" ? "No purchase orders created yet" : `No ${STATUS_LABELS[filterStatus]} purchase orders`}
             </p>
-            <button
-              onClick={() => setShowCreateModal(true)}
-              className="mt-4 px-6 py-2.5 bg-[#8B6F47] hover:bg-[#6B5D52] text-white rounded-lg font-semibold transition-colors"
-            >
-              Create Your First Purchase Order
-            </button>
+            {canCreatePO && (
+              <button
+                onClick={() => setShowCreateModal(true)}
+                className="mt-4 px-6 py-2.5 bg-[#8B6F47] hover:bg-[#6B5D52] text-white rounded-lg font-semibold transition-colors"
+              >
+                Create Your First Purchase Order
+              </button>
+            )}
           </div>
         ) : (
           <div className="space-y-4">
@@ -749,9 +890,10 @@ export default function PurchaseOrdersPage({ currentUser, onInventoryChange }) {
                           e.stopPropagation()
                           handleUpdatePOStatus(po.id, "ordered")
                         }}
-                        className="px-4 py-2 bg-primary hover:bg-primary/90 text-primary-foreground rounded-lg text-sm font-semibold transition-colors"
+                        disabled={isUpdatingPOStatus}
+                        className="px-4 py-2 bg-primary hover:bg-primary/90 text-primary-foreground rounded-lg text-sm font-semibold transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
                       >
-                        Confirm Order
+                        {isUpdatingPOStatus ? 'Confirming...' : 'Confirm Order'}
                       </button>
                     )}
                   </div>
@@ -812,6 +954,8 @@ function CreatePOModal({ suppliers, inventory, currentUser, onClose, onCreate, o
   const [newProductSellingPrice, setNewProductSellingPrice] = useState("")
   const [showAddSupplierModal, setShowAddSupplierModal] = useState(false)
   const [localSuppliers, setLocalSuppliers] = useState(suppliers)
+  const [isSubmitting, setIsSubmitting] = useState(false)
+  const isSubmittingRef = useRef(false)
 
   // Close product dropdown when clicking outside
   useEffect(() => {
@@ -929,8 +1073,9 @@ function CreatePOModal({ suppliers, inventory, currentUser, onClose, onCreate, o
     })
   }
 
-  const handleSubmit = (e) => {
+  const handleSubmit = async (e) => {
     e.preventDefault()
+    if (isSubmittingRef.current) return
     // Validate supplier (required by Supabase - supplier_id is NOT NULL)
     if (!formData.supplierId) {
       toast.error("Please select a supplier")
@@ -940,7 +1085,15 @@ function CreatePOModal({ suppliers, inventory, currentUser, onClose, onCreate, o
       toast.error("Please add at least one item to the purchase order")
       return
     }
-    onCreate(formData)
+    isSubmittingRef.current = true
+    setIsSubmitting(true)
+    try {
+      await onCreate(formData)
+    } catch (error) {
+      console.error('Failed to create PO:', error)
+      isSubmittingRef.current = false
+      setIsSubmitting(false)
+    }
   }
 
   const calculateTotal = () => {
@@ -1410,15 +1563,17 @@ function CreatePOModal({ suppliers, inventory, currentUser, onClose, onCreate, o
             <button
               type="button"
               onClick={onClose}
-              className="px-4 sm:px-6 py-2 sm:py-2.5 text-sm bg-white/90 dark:bg-slate-800/90 hover:bg-white dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200 border border-slate-200 dark:border-slate-700 rounded-lg font-semibold transition-colors order-2 sm:order-1"
+              disabled={isSubmitting}
+              className="px-4 sm:px-6 py-2 sm:py-2.5 text-sm bg-white/90 dark:bg-slate-800/90 hover:bg-white dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200 border border-slate-200 dark:border-slate-700 rounded-lg font-semibold transition-colors order-2 sm:order-1 disabled:opacity-50 disabled:cursor-not-allowed"
             >
               Cancel
             </button>
             <button
               type="submit"
-              className="px-4 sm:px-6 py-2 sm:py-2.5 text-sm bg-[#8B6F47] hover:bg-[#6B5D52] text-white rounded-lg font-semibold transition-colors order-1 sm:order-2"
+              disabled={isSubmitting}
+              className="px-4 sm:px-6 py-2 sm:py-2.5 text-sm bg-[#8B6F47] hover:bg-[#6B5D52] text-white rounded-lg font-semibold transition-colors order-1 sm:order-2 disabled:opacity-50 disabled:cursor-not-allowed"
             >
-              Create Purchase Order
+              {isSubmitting ? 'Creating...' : 'Create Purchase Order'}
             </button>
           </div>
         </form>
@@ -1558,9 +1713,26 @@ function QuickAddSupplierModal({ onClose, onSave }) {
 }
 
 function PODetailsModal({ po, supplier, onClose, onUpdateStatus }) {
+  const [isProcessing, setIsProcessing] = useState(false)
+  const isProcessingRef = useRef(false) // Synchronous guard against rapid double-clicks
+
   const calculateTotal = () => {
     if (!po?.items || !Array.isArray(po.items)) return po.totalAmount || 0
     return po.items.reduce((sum, item) => sum + (item.quantity * item.unitPrice), 0)
+  }
+
+  const handleStatusUpdate = async (poId, status) => {
+    if (isProcessingRef.current) return // Ref check is synchronous — blocks before React re-renders
+    isProcessingRef.current = true
+    setIsProcessing(true)
+    try {
+      await onUpdateStatus(poId, status)
+      onClose()
+    } catch (error) {
+      console.error('Failed to update PO status:', error)
+      isProcessingRef.current = false
+      setIsProcessing(false)
+    }
   }
 
   return (
@@ -1697,40 +1869,35 @@ function PODetailsModal({ po, supplier, onClose, onUpdateStatus }) {
             <div className="flex justify-end gap-3">
               {po.status === "draft" && (
                 <button
-                  onClick={() => {
-                    onUpdateStatus(po.id, "ordered")
-                    onClose()
-                  }}
-                  className="px-6 py-2.5 bg-primary hover:bg-primary/90 text-primary-foreground rounded-lg font-semibold transition-colors"
+                  onClick={() => handleStatusUpdate(po.id, "ordered")}
+                  disabled={isProcessing}
+                  className="px-6 py-2.5 bg-primary hover:bg-primary/90 text-primary-foreground rounded-lg font-semibold transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
                 >
-                  Confirm Order
+                  {isProcessing ? 'Processing...' : 'Confirm Order'}
                 </button>
               )}
               {po.status === "ordered" && (
                 <button
-                  onClick={() => {
-                    onUpdateStatus(po.id, "received")
-                    onClose()
-                  }}
-                  className="px-6 py-2.5 bg-success hover:bg-success/90 text-white rounded-lg font-semibold transition-colors"
+                  onClick={() => handleStatusUpdate(po.id, "received")}
+                  disabled={isProcessing}
+                  className="px-6 py-2.5 bg-success hover:bg-success/90 text-white rounded-lg font-semibold transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
                 >
-                  Mark as Received
+                  {isProcessing ? 'Processing...' : 'Mark as Received'}
                 </button>
               )}
               {(po.status === "draft" || po.status === "ordered") && (
                 <button
-                  onClick={() => {
-                    onUpdateStatus(po.id, "cancelled")
-                    onClose()
-                  }}
-                  className="px-6 py-2.5 bg-destructive hover:bg-destructive/90 text-white rounded-lg font-semibold transition-colors"
+                  onClick={() => handleStatusUpdate(po.id, "cancelled")}
+                  disabled={isProcessing}
+                  className="px-6 py-2.5 bg-destructive hover:bg-destructive/90 text-white rounded-lg font-semibold transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
                 >
-                  Cancel Order
+                  {isProcessing ? 'Processing...' : 'Cancel Order'}
                 </button>
               )}
               <button
                 onClick={onClose}
-                className="px-6 py-2.5 bg-secondary hover:bg-secondary/90 text-secondary-foreground rounded-lg font-semibold transition-colors"
+                disabled={isProcessing}
+                className="px-6 py-2.5 bg-secondary hover:bg-secondary/90 text-secondary-foreground rounded-lg font-semibold transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
               >
                 Close
               </button>

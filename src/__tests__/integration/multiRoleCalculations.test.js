@@ -11,6 +11,17 @@
 
 import { calculatePaymentMethodTotals, calculateTransactionMetrics, filterByUser } from '../../utils/transactionCalculations'
 
+// UUID constants — filterCompletedTransactions requires valid UUIDs
+const T = {
+  tx1: 'bbbbbbbb-0000-0000-0000-000000000001',
+  tx2: 'bbbbbbbb-0000-0000-0000-000000000002',
+  tx3: 'bbbbbbbb-0000-0000-0000-000000000003',
+  tx4: 'bbbbbbbb-0000-0000-0000-000000000004',
+  tx5: 'bbbbbbbb-0000-0000-0000-000000000005',
+  tx6: 'bbbbbbbb-0000-0000-0000-000000000006',
+  tx7: 'bbbbbbbb-0000-0000-0000-000000000007',
+}
+
 describe('Multi-Role Calculation Consistency', () => {
   // Simulated real-world transaction data
   let cashierTransactions
@@ -28,7 +39,7 @@ describe('Multi-Role Calculation Consistency', () => {
     cashierTransactions = [
       // Cashier 1 - Morning Shift
       {
-        id: 'tx1',
+        id: T.tx1,
         total: 500,
         paymentMethod: 'cash',
         paymentStatus: 'completed',
@@ -39,7 +50,7 @@ describe('Multi-Role Calculation Consistency', () => {
         shiftId: 'shift1'
       },
       {
-        id: 'tx2',
+        id: T.tx2,
         total: 1200,
         paymentMethod: 'mpesa',
         paymentStatus: 'completed',
@@ -50,7 +61,7 @@ describe('Multi-Role Calculation Consistency', () => {
         shiftId: 'shift1'
       },
       {
-        id: 'tx3',
+        id: T.tx3,
         total: 2000,
         paymentMethod: 'split',
         paymentStatus: 'completed',
@@ -67,7 +78,7 @@ describe('Multi-Role Calculation Consistency', () => {
       
       // Cashier 2 - Afternoon Shift
       {
-        id: 'tx4',
+        id: T.tx4,
         total: 800,
         paymentMethod: 'cash',
         paymentStatus: 'completed',
@@ -78,7 +89,7 @@ describe('Multi-Role Calculation Consistency', () => {
         shiftId: 'shift2'
       },
       {
-        id: 'tx5',
+        id: T.tx5,
         total: 1500,
         paymentMethod: 'split',
         paymentStatus: 'completed',
@@ -93,7 +104,7 @@ describe('Multi-Role Calculation Consistency', () => {
         shiftId: 'shift2'
       },
       {
-        id: 'tx6',
+        id: T.tx6,
         total: 300,
         paymentMethod: 'credit',
         paymentStatus: 'completed',
@@ -106,7 +117,7 @@ describe('Multi-Role Calculation Consistency', () => {
       
       // Late transaction - cancelled
       {
-        id: 'tx7',
+        id: T.tx7,
         total: 5000,
         paymentMethod: 'cash',
         paymentStatus: 'cancelled',

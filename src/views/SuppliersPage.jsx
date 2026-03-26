@@ -101,13 +101,15 @@ export default function SuppliersPage({ currentUser }) {
         title="Supplier Management"
         subtitle="Manage supplier information and contacts"
         actions={[
-          <button
-            key="add"
-            onClick={() => setShowAddModal(true)}
-            className="px-6 py-2.5 bg-[#8B6F47] hover:bg-[#6B5D52] text-white rounded-lg font-semibold transition-colors shadow-md hover:shadow-lg"
-          >
-            + Add Supplier
-          </button>
+          ...(canEdit ? [
+            <button
+              key="add"
+              onClick={() => setShowAddModal(true)}
+              className="px-6 py-2.5 bg-[#8B6F47] hover:bg-[#6B5D52] text-white rounded-lg font-semibold transition-colors shadow-md hover:shadow-lg"
+            >
+              + Add Supplier
+            </button>
+          ] : []),
         ]}
       />
 
@@ -129,12 +131,14 @@ export default function SuppliersPage({ currentUser }) {
             <p className="text-muted-foreground text-lg">
               {searchTerm ? "No suppliers found matching your search" : "No suppliers added yet"}
             </p>
-            <button
-              onClick={() => setShowAddModal(true)}
-              className="mt-4 px-6 py-2.5 bg-[#8B6F47] hover:bg-[#6B5D52] text-white rounded-lg font-semibold transition-colors"
-            >
-              Add Your First Supplier
-            </button>
+            {canEdit && (
+              <button
+                onClick={() => setShowAddModal(true)}
+                className="mt-4 px-6 py-2.5 bg-[#8B6F47] hover:bg-[#6B5D52] text-white rounded-lg font-semibold transition-colors"
+              >
+                Add Your First Supplier
+              </button>
+            )}
           </div>
         ) : (
           <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
@@ -146,23 +150,27 @@ export default function SuppliersPage({ currentUser }) {
                     <p className="text-sm text-muted-foreground">{supplier.category || "General"}</p>
                   </div>
                   <div className="flex gap-2">
-                    <button
-                      onClick={() => {
-                        setSelectedSupplier(supplier)
-                        setShowEditModal(true)
-                      }}
-                      className="p-2 text-primary hover:bg-primary/10 rounded transition-colors"
-                      title="Edit supplier"
-                    >
-                      ✏️
-                    </button>
-                    <button
-                      onClick={() => setSupplierToDelete(supplier)}
-                      className="p-2 text-destructive hover:bg-destructive/10 rounded transition-colors"
-                      title="Delete supplier"
-                    >
-                      🗑️
-                    </button>
+                    {canEdit && (
+                      <button
+                        onClick={() => {
+                          setSelectedSupplier(supplier)
+                          setShowEditModal(true)
+                        }}
+                        className="p-2 text-primary hover:bg-primary/10 rounded transition-colors"
+                        title="Edit supplier"
+                      >
+                        ✏️
+                      </button>
+                    )}
+                    {canEdit && (
+                      <button
+                        onClick={() => setSupplierToDelete(supplier)}
+                        className="p-2 text-destructive hover:bg-destructive/10 rounded transition-colors"
+                        title="Delete supplier"
+                      >
+                        🗑️
+                      </button>
+                    )}
                   </div>
                 </div>
                 

@@ -1,0 +1,38 @@
+#!/bin/bash
+# 🛑 STOP ALL SERVICES - Clean shutdown
+
+echo "🛑 Stopping DK POS System..."
+echo ""
+
+# Kill all processes
+pkill -9 -f "chrome.*wwebjs" 2>/dev/null && echo "✅ Chrome browser stopped"
+pkill -9 -f "node bot.js" 2>/dev/null && echo "✅ WhatsApp bot stopped"
+pkill -f "next dev" 2>/dev/null && echo "✅ PWA dev server stopped"
+pkill -f "ollama serve" 2>/dev/null && echo "✅ Ollama AI stopped"
+
+# Wait a moment to ensure cleanup
+sleep 1
+
+# Verify nothing is running
+BOT_RUNNING=$(pgrep -f "node bot.js" | wc -l)
+CHROME_RUNNING=$(pgrep -f "chrome.*wwebjs" | wc -l)
+PWA_RUNNING=$(pgrep -f "next dev" | wc -l)
+OLLAMA_RUNNING=$(pgrep -f "ollama serve" | wc -l)
+
+TOTAL=$((BOT_RUNNING + CHROME_RUNNING + PWA_RUNNING + OLLAMA_RUNNING))
+
+echo ""
+if [ $TOTAL -eq 0 ]; then
+    echo "✅ All services stopped cleanly. No background processes."
+else
+    echo "⚠️  Warning: Some processes still running:"
+    [ $BOT_RUNNING -gt 0 ] && echo "   - Bot: $BOT_RUNNING process(es)"
+    [ $CHROME_RUNNING -gt 0 ] && echo "   - Chrome: $CHROME_RUNNING process(es)"
+    [ $PWA_RUNNING -gt 0 ] && echo "   - PWA: $PWA_RUNNING process(es)"
+    [ $OLLAMA_RUNNING -gt 0 ] && echo "   - Ollama: $OLLAMA_RUNNING process(es)"
+    echo ""
+    echo "Run: sudo killall -9 chrome node ollama"
+fi
+
+echo ""
+echo "👋 Ready to start again with: ./go"

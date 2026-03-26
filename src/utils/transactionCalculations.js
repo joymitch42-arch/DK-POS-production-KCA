@@ -27,6 +27,17 @@ function isValidUUID(id) {
   return uuidPattern.test(id)
 }
 
+function getTransactionTimeValue(transaction) {
+  const rawValue =
+    transaction?.timestamp ||
+    transaction?.createdAt ||
+    transaction?.created_at ||
+    null
+
+  if (!rawValue) return NaN
+  return new Date(rawValue).getTime()
+}
+
 /**
  * Filter transactions by completion status
  * Includes: 
@@ -77,9 +88,13 @@ export function calculateCashTotal(transactions, includeIncomplete = false) {
   const txToProcess = includeIncomplete ? transactions : filterCompletedTransactions(transactions)
   
   return txToProcess.reduce((sum, t) => {
-    // Only pure cash transactions - split payments shown separately
+    // Pure cash transactions
     if (t.paymentMethod === 'cash') {
       return sum + ((t.total || t.amount) ?? 0)
+    }
+    // Cash component of split payments
+    if (t.paymentMethod === 'split' && t.splitPayment) {
+      return sum + (t.splitPayment.cashAmount || 0)
     }
     return sum
   }, 0)
@@ -101,9 +116,13 @@ export function calculateMPesaTotal(transactions, includeIncomplete = false) {
   const txToProcess = includeIncomplete ? transactions : filterCompletedTransactions(transactions)
   
   return txToProcess.reduce((sum, t) => {
-    // Only pure M-Pesa transactions - split payments shown separately
+    // Pure M-Pesa transactions
     if (t.paymentMethod === 'mpesa') {
       return sum + ((t.total || t.amount) ?? 0)
+    }
+    // M-Pesa component of split payments
+    if (t.paymentMethod === 'split' && t.splitPayment) {
+      return sum + (t.splitPayment.mpesaAmount || 0)
     }
     return sum
   }, 0)
@@ -125,14 +144,8 @@ export function calculateCreditTotal(transactions, includeIncomplete = false) {
   const txToProcess = includeIncomplete ? transactions : filterCompletedTransactions(transactions)
   
   return txToProcess.reduce((sum, t) => {
-    // CRITICAL: Only count credit that is still PENDING (not yet paid)
-    // Once customer pays, paymentStatus changes to 'completed' and it's no longer accounts receivable
-    // FIXED: Subtract paidAmount to handle partial payments correctly
-    if (t.paymentMethod === 'credit' && t.paymentStatus === 'pending') {
-      const totalAmount = (t.total || t.amount) ?? 0
-      const paidAmount = t.paidAmount || 0
-      const unpaidAmount = totalAmount - paidAmount
-      return sum + unpaidAmount
+    if (t.paymentMethod === 'credit') {
+      return sum + ((t.total || t.amount) ?? 0)
     }
     return sum
   }, 0)
@@ -153,10 +166,7 @@ export function calculateTotalSales(transactions, includeIncomplete = false) {
   
   const txToProcess = includeIncomplete ? transactions : filterCompletedTransactions(transactions)
   
-  // CRITICAL: Exclude credit sales from revenue total
   return txToProcess.reduce((sum, t) => {
-    // Skip credit transactions - they're accounts receivable, not revenue
-    if (t.paymentMethod === 'credit') return sum
     return sum + ((t.total || t.amount) ?? 0)
   }, 0)
 }
@@ -215,18 +225,15 @@ export function calculatePaymentMethodTotals(transactions, includeIncomplete = f
         break
         
       case 'credit':
-        // CRITICAL: Only count UNPAID credit (pending status)
-        // Paid credit transactions have paymentStatus: 'completed' and should not be counted as accounts receivable
-        // FIXED: Subtract paidAmount to handle partial payments correctly
-        if (t.paymentStatus === 'pending') {
-          const paidAmount = t.paidAmount || 0
-          const unpaidAmount = amount - paidAmount
-          creditTotal += unpaidAmount
-        }
+        creditTotal += amount
         break
         
       case 'split':
-        // Don't add to cash/mpesa - show split payments separately
+        // Decompose split payments into cash and M-Pesa components
+        if (t.splitPayment) {
+          cashTotal += t.splitPayment.cashAmount || 0
+          mpesaTotal += t.splitPayment.mpesaAmount || 0
+        }
         splitTotal += amount
         splitCount++
         break
@@ -237,11 +244,10 @@ export function calculatePaymentMethodTotals(transactions, includeIncomplete = f
     }
   })
   
-  // CRITICAL: Revenue = money actually collected (excludes credit)
-  const total = cashTotal + mpesaTotal + splitTotal
-  
-  // Total sales volume (includes credit for business metrics only)
-  const totalWithCredit = total + creditTotal
+  // Total = cash collected + mpesa collected + credit sales
+  // Split is already decomposed into cash/mpesa above — not separately added
+  const total = cashTotal + mpesaTotal + creditTotal
+  const totalWithCredit = total
   
   return {
     cashTotal,
@@ -341,7 +347,8 @@ export function filterByDateRange(transactions, startDate, endDate = null) {
   const end = endDate ? new Date(endDate).getTime() : Date.now()
   
   return transactions.filter(t => {
-    const txDate = new Date(t.timestamp).getTime()
+    const txDate = getTransactionTimeValue(t)
+    if (Number.isNaN(txDate)) return false
     return txDate >= start && txDate <= end
   })
 }
@@ -388,7 +395,8 @@ export function filterByShift(transactions, shift) {
     if (shiftTxIds.has(t.id)) return true
     
     // Fallback: timestamp range + cashier match
-    const txTime = new Date(t.timestamp).getTime()
+    const txTime = getTransactionTimeValue(t)
+    if (Number.isNaN(txTime)) return false
     const matchesTime = txTime >= shiftStart && txTime <= shiftEnd
     const matchesCashier = String(t.userId) === String(shift.userId) || 
                            String(t.cashierId) === String(shift.userId)
@@ -485,8 +493,9 @@ export function calculateDailySales(transactions, days = 7) {
     nextDay.setDate(nextDay.getDate() + 1)
     
     const dayTransactions = transactions.filter(t => {
-      const txDate = new Date(t.timestamp)
-      return txDate >= date && txDate < nextDay
+      const txTime = getTransactionTimeValue(t)
+      if (Number.isNaN(txTime)) return false
+      return txTime >= date.getTime() && txTime < nextDay.getTime()
     })
     
     const metrics = calculateTransactionMetrics(dayTransactions, false)

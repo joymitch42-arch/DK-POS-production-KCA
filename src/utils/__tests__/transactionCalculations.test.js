@@ -23,11 +23,26 @@ import {
   calculateDailySales
 } from '../transactionCalculations'
 
+// UUID constants for test fixtures — filterCompletedTransactions requires valid UUIDs
+const TEST_IDS = {
+  tx1:      'aaaaaaaa-0000-0000-0000-000000000001',
+  tx2:      'aaaaaaaa-0000-0000-0000-000000000002',
+  tx3:      'aaaaaaaa-0000-0000-0000-000000000003',
+  tx4:      'aaaaaaaa-0000-0000-0000-000000000004',
+  tx5:      'aaaaaaaa-0000-0000-0000-000000000005',
+  tx6:      'aaaaaaaa-0000-0000-0000-000000000006',
+  tx7:      'aaaaaaaa-0000-0000-0000-000000000007',
+  txSplit:  'aaaaaaaa-0000-0000-0000-000000000010',
+  badSplit: 'aaaaaaaa-0000-0000-0000-000000000011',
+  txTest:   'aaaaaaaa-0000-0000-0000-000000000012',
+  txUnknown:'aaaaaaaa-0000-0000-0000-000000000013',
+}
+
 // Test Data
 const mockTransactions = [
   // Cash transaction
   {
-    id: 'tx1',
+    id: TEST_IDS.tx1,
     total: 500,
     amount: 500,
     paymentMethod: 'cash',
@@ -38,7 +53,7 @@ const mockTransactions = [
   },
   // M-Pesa transaction
   {
-    id: 'tx2',
+    id: TEST_IDS.tx2,
     total: 800,
     amount: 800,
     paymentMethod: 'mpesa',
@@ -49,7 +64,7 @@ const mockTransactions = [
   },
   // Split payment transaction - CRITICAL TEST CASE
   {
-    id: 'tx3',
+    id: TEST_IDS.tx3,
     total: 1000,
     amount: 1000,
     paymentMethod: 'split',
@@ -64,7 +79,7 @@ const mockTransactions = [
   },
   // Credit transaction
   {
-    id: 'tx4',
+    id: TEST_IDS.tx4,
     total: 300,
     amount: 300,
     paymentMethod: 'credit',
@@ -75,7 +90,7 @@ const mockTransactions = [
   },
   // Cancelled transaction - should be excluded
   {
-    id: 'tx5',
+    id: TEST_IDS.tx5,
     total: 2000,
     amount: 2000,
     paymentMethod: 'cash',
@@ -86,7 +101,7 @@ const mockTransactions = [
   },
   // Pending cancellation - should be excluded
   {
-    id: 'tx6',
+    id: TEST_IDS.tx6,
     total: 1500,
     amount: 1500,
     paymentMethod: 'mpesa',
@@ -97,7 +112,7 @@ const mockTransactions = [
   },
   // Transaction without status (legacy) - should be included
   {
-    id: 'tx7',
+    id: TEST_IDS.tx7,
     total: 200,
     amount: 200,
     paymentMethod: 'cash',
@@ -112,9 +127,9 @@ describe('Transaction Calculations - Filter Functions', () => {
     const completed = filterCompletedTransactions(mockTransactions)
     
     expect(completed.length).toBe(5)
-    expect(completed.find(t => t.id === 'tx5')).toBeUndefined() // cancelled
-    expect(completed.find(t => t.id === 'tx6')).toBeUndefined() // pending_cancellation
-    expect(completed.find(t => t.id === 'tx7')).toBeDefined() // no status (legacy)
+    expect(completed.find(t => t.id === TEST_IDS.tx5)).toBeUndefined() // cancelled
+    expect(completed.find(t => t.id === TEST_IDS.tx6)).toBeUndefined() // pending_cancellation
+    expect(completed.find(t => t.id === TEST_IDS.tx7)).toBeDefined() // no status (legacy)
   })
 
   test('filterCompletedTransactions should handle empty array', () => {
@@ -236,7 +251,7 @@ describe('Transaction Calculations - Payment Method Breakdown (CRITICAL)', () =>
   test('calculatePaymentMethodTotals split payment verification', () => {
     // Create isolated split payment test
     const splitOnly = [{
-      id: 'split-test',
+      id: TEST_IDS.txSplit,
       total: 1000,
       paymentMethod: 'split',
       paymentStatus: 'completed',
@@ -341,13 +356,13 @@ describe('Transaction Calculations - Filter by Shift', () => {
     userId: 'user1',
     sessionStartTime: '2026-03-01T10:00:00Z',
     sessionEndTime: '2026-03-01T14:00:00Z',
-    transactionIds: ['tx1', 'tx2']
+    transactionIds: [TEST_IDS.tx1, TEST_IDS.tx2]
   }
 
   test('filterByShift should filter by shiftId on transaction', () => {
     const txWithShiftId = mockTransactions.map(t => ({
       ...t,
-      shiftId: t.id === 'tx1' || t.id === 'tx2' ? 'shift1' : null
+      shiftId: t.id === TEST_IDS.tx1 || t.id === TEST_IDS.tx2 ? 'shift1' : null
     }))
     
     const filtered = filterByShift(txWithShiftId, mockShift)
@@ -359,8 +374,8 @@ describe('Transaction Calculations - Filter by Shift', () => {
     const filtered = filterByShift(mockTransactions, mockShift)
     
     // Should include tx1 and tx2 from transactionIds array
-    expect(filtered.some(t => t.id === 'tx1')).toBe(true)
-    expect(filtered.some(t => t.id === 'tx2')).toBe(true)
+    expect(filtered.some(t => t.id === TEST_IDS.tx1)).toBe(true)
+    expect(filtered.some(t => t.id === TEST_IDS.tx2)).toBe(true)
   })
 
   test('filterByShift should fallback to timestamp + cashier match', () => {
@@ -384,7 +399,7 @@ describe('Transaction Calculations - Shift Metrics', () => {
       cashierName: 'John Doe',
       sessionStartTime: '2026-03-01T10:00:00Z',
       sessionEndTime: '2026-03-01T14:00:00Z',
-      transactionIds: ['tx1', 'tx2']
+      transactionIds: [TEST_IDS.tx1, TEST_IDS.tx2]
     }
     
     const metrics = calculateShiftMetrics(mockTransactions, mockShift)
@@ -456,7 +471,7 @@ describe('Transaction Calculations - Consistency Tests (CRITICAL)', () => {
 
   test('Split payment should not be double-counted', () => {
     const splitOnly = [{
-      id: 'split-test',
+      id: TEST_IDS.txSplit,
       total: 1000,
       paymentMethod: 'split',
       paymentStatus: 'completed',
@@ -490,7 +505,7 @@ describe('Transaction Calculations - Consistency Tests (CRITICAL)', () => {
 describe('Transaction Calculations - Edge Cases', () => {
   test('should handle missing splitPayment object', () => {
     const txMissingSplit = [{
-      id: 'bad-split',
+      id: TEST_IDS.badSplit,
       total: 1000,
       paymentMethod: 'split',
       paymentStatus: 'completed'
@@ -506,7 +521,7 @@ describe('Transaction Calculations - Edge Cases', () => {
 
   test('should handle transactions with total but no amount', () => {
     const tx = [{
-      id: 'tx-test',
+      id: TEST_IDS.txTest,
       total: 500,
       paymentMethod: 'cash',
       paymentStatus: 'completed'
@@ -519,7 +534,7 @@ describe('Transaction Calculations - Edge Cases', () => {
 
   test('should handle transactions with amount but no total', () => {
     const tx = [{
-      id: 'tx-test',
+      id: TEST_IDS.txTest,
       amount: 500,
       paymentMethod: 'cash',
       paymentStatus: 'completed'
@@ -532,7 +547,7 @@ describe('Transaction Calculations - Edge Cases', () => {
 
   test('should handle unknown payment method', () => {
     const tx = [{
-      id: 'tx-unknown',
+      id: TEST_IDS.txUnknown,
       total: 500,
       paymentMethod: 'unknown-method',
       paymentStatus: 'completed'

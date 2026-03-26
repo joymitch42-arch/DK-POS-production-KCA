@@ -10,7 +10,16 @@
  */
 export function hasRealtimeAccess(user) {
   if (!user) return false;
-  return user.has_realtime_access === true;
+  const realtimeFlag = user.has_realtime_access ?? user.hasRealtimeAccess;
+
+  // Primary entitlement flag
+  if (realtimeFlag === true || realtimeFlag === 'true') return true;
+
+  // Fallback for stale session payloads where feature flags may be missing
+  if (user.is_super_admin === true || user.isSuperAdmin === true) return true;
+  if (user.subscription_tier === 'premium' || user.subscriptionTier === 'premium') return true;
+
+  return false;
 }
 
 /**

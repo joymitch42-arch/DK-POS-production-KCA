@@ -94,8 +94,16 @@ export default function ExpensesPage({ currentUser }) {
     loadExpenses()
   }, [currentUser])
 
-  const [metrics, setMetrics] = useState({ income: 0, expenses: 0, cashIncome: 0, mpesaIncome: 0 })
-  const [filteredExpenses, setFilteredExpenses] = useState([])
+  const [metrics, setMetrics] = useState({
+    income: 0,
+    expenses: 0,
+    cashIncome: 0,
+    mpesaIncome: 0,
+    supplierPayments: 0,
+    salaryPayments: 0,
+    salesCount: 0,
+  })
+  const [combinedEntries, setCombinedEntries] = useState([])
 
   useEffect(() => {
     const loadMetrics = async () => {
@@ -103,20 +111,36 @@ export default function ExpensesPage({ currentUser }) {
         // Calculate metrics inline to avoid stale closure issues
         const userId = currentUser?.id
         if (!userId) {
-          setMetrics({ income: 0, expenses: 0, cashIncome: 0, mpesaIncome: 0 })
-          setFilteredExpenses([])
+          setMetrics({
+            income: 0,
+            expenses: 0,
+            cashIncome: 0,
+            mpesaIncome: 0,
+            supplierPayments: 0,
+            salaryPayments: 0,
+            salesCount: 0,
+          })
+          setCombinedEntries([])
           return
         }
 
         const adminId = getAdminIdForStorage(currentUser)
         const sharedData = await readSharedData(adminId)
         const transactions = sharedData.transactions || []
+        const supplierPayments = sharedData.supplierPayments || []
+        const sharedExpenses = sharedData.expenses || []
+        const suppliers = sharedData.suppliers || []
         
         // Calculate start date based on dateRange (using business day boundaries)
         let startDate = getDateRangeStart(dateRange)
 
         // Filter transactions by date and status using centralized utility
-        const dateFilteredTransactions = transactions.filter(t => new Date(t.timestamp) >= startDate)
+        const dateFilteredTransactions = transactions.filter(t => {
+          const transactionDate = new Date(t.timestamp || t.businessDayDate || t.business_day_date || t.createdAt || t.created_at)
+          const isInDateRange = !Number.isNaN(transactionDate.getTime()) && transactionDate >= startDate
+          const matchesBranch = !selectedBranchId || t.branchId === selectedBranchId || t.branch_id === selectedBranchId
+          return isInDateRange && matchesBranch
+        })
         const completedTransactions = filterCompletedTransactions(dateFilteredTransactions)
         
         // Calculate income from sales using centralized calculations (handles split payments correctly)
@@ -124,19 +148,40 @@ export default function ExpensesPage({ currentUser }) {
         const salesIncome = salesTotals.total
         const salesCashIncome = salesTotals.cashTotal // Includes cash portion of split payments
         const salesMpesaIncome = salesTotals.mpesaTotal // Includes mpesa portion of split payments
+        const salesCount = completedTransactions.length
 
         // Add loan repayments to income (money received from customers, exclude soft-deleted)
         const loanRepayments = expenses
-          .filter(e => !e.deletedAt && new Date(e.date) >= startDate && e.type === 'income')
+          .filter(e => {
+            if (e.deletedAt) return false
+            if (e.type !== 'income') return false
+            const entryDate = new Date(e.date || e.expenseDate || e.expense_date || e.createdAt || e.created_at)
+            if (Number.isNaN(entryDate.getTime()) || entryDate < startDate) return false
+            return !selectedBranchId || e.branchId === selectedBranchId || e.branch_id === selectedBranchId
+          })
           .reduce((sum, e) => sum + (parseFloat(e.amount) || 0), 0)
         
         // Break down loan repayments by payment method (exclude soft-deleted)
         const loanCashIncome = expenses
-          .filter(e => !e.deletedAt && new Date(e.date) >= startDate && e.type === 'income' && (e.paymentMethod === 'Cash' || e.paymentMethod === 'cash'))
+          .filter(e => {
+            if (e.deletedAt) return false
+            if (e.type !== 'income') return false
+            if (!(e.paymentMethod === 'Cash' || e.paymentMethod === 'cash')) return false
+            const entryDate = new Date(e.date || e.expenseDate || e.expense_date || e.createdAt || e.created_at)
+            if (Number.isNaN(entryDate.getTime()) || entryDate < startDate) return false
+            return !selectedBranchId || e.branchId === selectedBranchId || e.branch_id === selectedBranchId
+          })
           .reduce((sum, e) => sum + (parseFloat(e.amount) || 0), 0)
         
         const loanMpesaIncome = expenses
-          .filter(e => !e.deletedAt && new Date(e.date) >= startDate && e.type === 'income' && (e.paymentMethod === 'M-Pesa' || e.paymentMethod === 'mpesa'))
+          .filter(e => {
+            if (e.deletedAt) return false
+            if (e.type !== 'income') return false
+            if (!(e.paymentMethod === 'M-Pesa' || e.paymentMethod === 'mpesa')) return false
+            const entryDate = new Date(e.date || e.expenseDate || e.expense_date || e.createdAt || e.created_at)
+            if (Number.isNaN(entryDate.getTime()) || entryDate < startDate) return false
+            return !selectedBranchId || e.branchId === selectedBranchId || e.branch_id === selectedBranchId
+          })
           .reduce((sum, e) => sum + (parseFloat(e.amount) || 0), 0)
         
         const income = salesIncome + loanRepayments
@@ -145,39 +190,129 @@ export default function ExpensesPage({ currentUser }) {
 
         // Calculate expenses (exclude income entries like loan repayments and soft-deleted items)
         const expensesTotal = expenses
-          .filter(e => !e.deletedAt && new Date(e.date) >= startDate && e.type !== 'income')
+          .filter(e => {
+            if (e.deletedAt) return false
+            if (e.type === 'income') return false
+            const entryDate = new Date(e.date || e.expenseDate || e.expense_date || e.createdAt || e.created_at)
+            if (Number.isNaN(entryDate.getTime()) || entryDate < startDate) return false
+            return !selectedBranchId || e.branchId === selectedBranchId || e.branch_id === selectedBranchId
+          })
           .reduce((sum, e) => sum + (parseFloat(e.amount) || 0), 0)
 
-        setMetrics({ income, expenses: expensesTotal, cashIncome, mpesaIncome })
+        const supplierPaymentsTotal = supplierPayments
+          .filter(sp => {
+            if (sp.deletedAt || sp.deleted_at) return false
+            const paymentDate = new Date(sp.paymentDate || sp.payment_date || sp.date || sp.createdAt || sp.created_at)
+            if (Number.isNaN(paymentDate.getTime()) || paymentDate < startDate) return false
+            return !selectedBranchId || sp.branchId === selectedBranchId || sp.branch_id === selectedBranchId
+          })
+          .reduce((sum, sp) => sum + (parseFloat(sp.amount) || 0), 0)
 
-        // Calculate filtered expenses for display
-        const filtered = expenses.filter(exp => {
-          if (exp.deletedAt) return false
-          const expDate = new Date(exp.date)
-          const matchesDate = expDate >= startDate
-          const matchesSearch = searchTerm === "" || 
-            exp.description.toLowerCase().includes(searchTerm.toLowerCase()) ||
-            exp.category.toLowerCase().includes(searchTerm.toLowerCase())
-          // Branch filter for admin
-          const matchesBranch = !selectedBranchId || exp.branchId === selectedBranchId
-          return matchesDate && matchesSearch && matchesBranch
+        const salaryAndOtherEntries = sharedExpenses.filter(e => {
+          if (e.deletedAt || e.deleted_at) return false
+          const paymentCategory = (e.paymentCategory || e.payment_category || '').toLowerCase()
+          if (!(paymentCategory === 'salary' || paymentCategory === 'other')) return false
+          const entryDate = new Date(e.expenseDate || e.expense_date || e.date || e.createdAt || e.created_at)
+          if (Number.isNaN(entryDate.getTime()) || entryDate < startDate) return false
+          return !selectedBranchId || e.branchId === selectedBranchId || e.branch_id === selectedBranchId
         })
-        setFilteredExpenses(filtered)
+
+        const salaryPaymentsTotal = salaryAndOtherEntries
+          .reduce((sum, entry) => sum + (parseFloat(entry.amount) || 0), 0)
+
+        setMetrics({
+          income,
+          expenses: expensesTotal,
+          cashIncome,
+          mpesaIncome,
+          supplierPayments: supplierPaymentsTotal,
+          salaryPayments: salaryPaymentsTotal,
+          salesCount,
+        })
+
+        const supplierNameMap = new Map(suppliers.map(s => [s.id, s.name]))
+
+        const trackerEntries = expenses
+          .filter(exp => {
+            if (exp.deletedAt) return false
+            if (exp.type === 'income') return false
+            const expDate = new Date(exp.date || exp.expenseDate || exp.expense_date || exp.createdAt || exp.created_at)
+            if (Number.isNaN(expDate.getTime()) || expDate < startDate) return false
+            return !selectedBranchId || exp.branchId === selectedBranchId || exp.branch_id === selectedBranchId
+          })
+          .map(exp => ({
+            ...exp,
+            _source: 'tracker',
+            _editable: true,
+            _displayDate: exp.date || exp.expenseDate || exp.expense_date || exp.createdAt || exp.created_at,
+            _description: exp.description || 'Expense',
+            _category: exp.category || 'Operations',
+            _amount: parseFloat(exp.amount) || 0,
+          }))
+
+        const supplierEntries = supplierPayments
+          .filter(sp => {
+            if (sp.deletedAt || sp.deleted_at) return false
+            const paymentDate = new Date(sp.paymentDate || sp.payment_date || sp.date || sp.createdAt || sp.created_at)
+            if (Number.isNaN(paymentDate.getTime()) || paymentDate < startDate) return false
+            return !selectedBranchId || sp.branchId === selectedBranchId || sp.branch_id === selectedBranchId
+          })
+          .map(sp => {
+            const supplierName = supplierNameMap.get(sp.supplierId || sp.supplier_id) || 'Supplier'
+            return {
+              ...sp,
+              _source: 'supplier',
+              _editable: false,
+              _displayDate: sp.paymentDate || sp.payment_date || sp.date || sp.createdAt || sp.created_at,
+              _description: `Payment to ${supplierName}`,
+              _category: 'Supplier Payment',
+              _amount: parseFloat(sp.amount) || 0,
+            }
+          })
+
+        const salaryEntries = salaryAndOtherEntries.map(entry => ({
+          ...entry,
+          _source: 'shared',
+          _editable: false,
+          _displayDate: entry.expenseDate || entry.expense_date || entry.date || entry.createdAt || entry.created_at,
+          _description: entry.description || entry.vendorName || entry.vendor_name || 'Salary / General Payment',
+          _category: entry.category || 'Salaries',
+          _amount: parseFloat(entry.amount) || 0,
+        }))
+
+        const normalizedSearch = searchTerm.trim().toLowerCase()
+        const allEntries = [...trackerEntries, ...supplierEntries, ...salaryEntries]
+          .filter(entry => {
+            if (!normalizedSearch) return true
+            const description = String(entry._description || '').toLowerCase()
+            const category = String(entry._category || '').toLowerCase()
+            return description.includes(normalizedSearch) || category.includes(normalizedSearch)
+          })
+          .sort((a, b) => new Date(b._displayDate) - new Date(a._displayDate))
+
+        setCombinedEntries(allEntries)
       } catch (error) {
         console.error('Error loading metrics:', error)
-        setMetrics({ income: 0, expenses: 0, cashIncome: 0, mpesaIncome: 0 })
-        setFilteredExpenses([])
+        setMetrics({
+          income: 0,
+          expenses: 0,
+          cashIncome: 0,
+          mpesaIncome: 0,
+          supplierPayments: 0,
+          salaryPayments: 0,
+          salesCount: 0,
+        })
+        setCombinedEntries([])
       }
     }
     loadMetrics()
   }, [expenses, dateRange, currentUser, searchTerm, selectedBranchId])
 
-  const totalExpenses = filteredExpenses.reduce((sum, e) => {
-    const amount = parseFloat(e.amount) || 0
-    // Income entries (loan repayments) should reduce expenses
-    return e.type === 'income' ? sum - amount : sum + amount
-  }, 0)
-  const expensePercentage = metrics.income > 0 ? (metrics.expenses / metrics.income) * 100 : 0
+  const totalOut = metrics.expenses + metrics.supplierPayments + metrics.salaryPayments
+  const netProfit = metrics.income - totalOut
+  const isProfit = netProfit >= 0
+  const expensePercentage = metrics.income > 0 ? (totalOut / metrics.income) * 100 : 0
+  const incomeCoverage = totalOut > 0 ? (metrics.income / totalOut) * 100 : 100
   const isOverLimit = settings.enableSpendingAlerts && expensePercentage > settings.spendingLimitPercentage
 
   const handleAddExpense = async (newExpense) => {
@@ -305,8 +440,14 @@ export default function ExpensesPage({ currentUser }) {
                          dateRange === 'week' ? 'week' :
                          dateRange === 'month' ? 'month' : 'all'
     const filename = `expenses_${dateRangeText}_${new Date().toISOString().split('T')[0]}.csv`
-    exportExpensesToCSV(filteredExpenses, filename)
-    toast.success(`Exported ${filteredExpenses.length} expense(s) to ${filename}`)
+    const exportRows = combinedEntries.map(entry => ({
+      date: entry._displayDate,
+      category: `${entry._category} (${entry._source})`,
+      description: entry._description,
+      amount: entry._amount,
+    }))
+    exportExpensesToCSV(exportRows, filename)
+    toast.success(`Exported ${combinedEntries.length} entry(s) to ${filename}`)
   }
 
   return (
@@ -319,7 +460,7 @@ export default function ExpensesPage({ currentUser }) {
             key="export"
             onClick={handleExportCSV}
             className="px-4 py-2.5 bg-success hover:bg-success/90 text-white rounded-lg font-semibold transition-colors shadow-md hover:shadow-lg mr-2"
-            disabled={filteredExpenses.length === 0}
+            disabled={combinedEntries.length === 0}
           >
             📥 Export CSV
           </button>,
@@ -330,13 +471,15 @@ export default function ExpensesPage({ currentUser }) {
           >
             ⚙️ Settings
           </button>,
-          <button
-            key="add"
-            onClick={() => setShowAddModal(true)}
-            className="px-6 py-2.5 bg-primary hover:bg-primary/90 text-primary-foreground rounded-lg font-semibold transition-colors shadow-md hover:shadow-lg"
-          >
-            + Add Expense
-          </button>,
+          ...(canEditExpenses ? [
+            <button
+              key="add"
+              onClick={() => setShowAddModal(true)}
+              className="px-6 py-2.5 bg-primary hover:bg-primary/90 text-primary-foreground rounded-lg font-semibold transition-colors shadow-md hover:shadow-lg"
+            >
+              + Add Expense
+            </button>,
+          ] : []),
         ]}
       />
 
@@ -361,7 +504,7 @@ export default function ExpensesPage({ currentUser }) {
               <span>Spending Limit Exceeded!</span>
             </h3>
             <p className="text-foreground text-base">
-              Your expenses are at <span className="font-bold text-destructive text-lg">{expensePercentage.toFixed(1)}%</span> of income, 
+              Your total costs are at <span className="font-bold text-destructive text-lg">{expensePercentage.toFixed(1)}%</span> of income,
               exceeding your limit of <span className="font-bold text-destructive text-lg">{settings.spendingLimitPercentage}%</span>.
               <br/>
               <span className="text-sm text-muted-foreground mt-1 block">
@@ -388,6 +531,35 @@ export default function ExpensesPage({ currentUser }) {
           ))}
         </div>
 
+        <div className="mb-6 bg-card border border-border rounded-xl p-5 shadow-sm">
+          <div className="text-lg font-bold text-foreground mb-4">Profit & Loss Summary</div>
+          <div className="space-y-2 text-sm md:text-base">
+            <div className="flex justify-between gap-4">
+              <span className="text-muted-foreground">(+) Sales Revenue</span>
+              <span className="font-semibold text-green-600 dark:text-green-400">{BUSINESS_INFO.currency} {metrics.income.toLocaleString()}</span>
+            </div>
+            <div className="flex justify-between gap-4">
+              <span className="text-muted-foreground">(-) Operating Expenses</span>
+              <span className="font-semibold text-destructive">{BUSINESS_INFO.currency} {metrics.expenses.toLocaleString()}</span>
+            </div>
+            <div className="flex justify-between gap-4">
+              <span className="text-muted-foreground">(-) Stock Purchases (Suppliers)</span>
+              <span className="font-semibold text-destructive">{BUSINESS_INFO.currency} {metrics.supplierPayments.toLocaleString()}</span>
+            </div>
+            <div className="flex justify-between gap-4">
+              <span className="text-muted-foreground">(-) Salaries & General Payments</span>
+              <span className="font-semibold text-destructive">{BUSINESS_INFO.currency} {metrics.salaryPayments.toLocaleString()}</span>
+            </div>
+            <div className="h-px bg-border my-3"></div>
+            <div className="flex justify-between gap-4 text-base md:text-lg">
+              <span className="font-bold text-foreground">{isProfit ? 'NET PROFIT' : 'NET LOSS'}</span>
+              <span className={`font-bold ${isProfit ? 'text-green-600 dark:text-green-400' : 'text-destructive'}`}>
+                {BUSINESS_INFO.currency} {Math.abs(netProfit).toLocaleString()} {isProfit ? '✅' : '❌'}
+              </span>
+            </div>
+          </div>
+        </div>
+
         {/* Stats Cards */}
         <div className="grid grid-cols-1 md:grid-cols-3 gap-4 mb-6">
           <div 
@@ -407,7 +579,7 @@ export default function ExpensesPage({ currentUser }) {
             }}
           >
             <div className="flex items-center justify-between mb-3">
-              <div className="text-sm opacity-90 font-medium">💰 Total Income</div>
+              <div className="text-sm opacity-90 font-medium">💰 Sales Revenue</div>
               <div className="bg-white/20 rounded-lg px-3 py-1 text-xs font-bold">
                 {dateRange.toUpperCase()}
               </div>
@@ -421,6 +593,9 @@ export default function ExpensesPage({ currentUser }) {
               <div className="flex justify-between">
                 <span>📱 M-Pesa:</span>
                 <span className="font-semibold">{BUSINESS_INFO.currency} {metrics.mpesaIncome.toLocaleString()}</span>
+              </div>
+              <div className="text-xs opacity-90 pt-1">
+                {metrics.salesCount} completed sale{metrics.salesCount !== 1 ? 's' : ''}
               </div>
             </div>
           </div>
@@ -441,37 +616,37 @@ export default function ExpensesPage({ currentUser }) {
             }}
           >
             <div className="flex items-center justify-between mb-3">
-              <div className="text-sm opacity-90 font-medium">💸 Total Expenses</div>
+              <div className="text-sm opacity-90 font-medium">💸 Total Costs</div>
               <div className="bg-white/20 rounded-lg px-3 py-1 text-xs font-bold">
                 {dateRange.toUpperCase()}
               </div>
             </div>
-            <div className="text-4xl font-bold mb-2">{BUSINESS_INFO.currency} {metrics.expenses.toLocaleString()}</div>
-            <div className="text-sm opacity-90">
-              {filteredExpenses.length} expense{filteredExpenses.length !== 1 ? 's' : ''} recorded
+            <div className="text-4xl font-bold mb-2">{BUSINESS_INFO.currency} {totalOut.toLocaleString()}</div>
+            <div className="text-sm opacity-90 space-y-1">
+              <div className="flex justify-between">
+                <span>🏪 Operating:</span>
+                <span className="font-semibold">{BUSINESS_INFO.currency} {metrics.expenses.toLocaleString()}</span>
+              </div>
+              <div className="flex justify-between">
+                <span>📦 Stock:</span>
+                <span className="font-semibold">{BUSINESS_INFO.currency} {metrics.supplierPayments.toLocaleString()}</span>
+              </div>
+              <div className="flex justify-between">
+                <span>👥 Salaries/Other:</span>
+                <span className="font-semibold">{BUSINESS_INFO.currency} {metrics.salaryPayments.toLocaleString()}</span>
+              </div>
             </div>
           </div>
-          <div className="bg-linear-to-br from-blue-500 to-blue-600 text-white rounded-xl p-6 shadow-lg hover:shadow-xl transition-all hover:scale-[1.02]">
-            <div className="text-sm opacity-90 mb-3 font-medium">📊 Net Profit</div>
+          <div className={`text-white rounded-xl p-6 shadow-lg hover:shadow-xl transition-all hover:scale-[1.02] ${isProfit ? 'bg-linear-to-br from-emerald-500 to-emerald-700' : 'bg-linear-to-br from-rose-500 to-rose-700'}`}>
+            <div className="text-sm opacity-90 mb-3 font-medium">{isProfit ? '✅ PROFIT' : '❌ LOSS'}</div>
             <div className={`text-4xl font-bold mb-2`}>
-              {BUSINESS_INFO.currency} {(metrics.income - metrics.expenses).toLocaleString()}
+              {BUSINESS_INFO.currency} {Math.abs(netProfit).toLocaleString()}
             </div>
             <div className="text-sm opacity-90">
-              <div className="flex justify-between items-center">
-                <span>Expense Ratio:</span>
-                <span className={`font-bold text-lg ${isOverLimit ? 'text-yellow-300' : 'text-white'}`}>
-                  {expensePercentage.toFixed(1)}%
-                </span>
-              </div>
-              <div className="mt-2 bg-white/20 rounded-full h-2 overflow-hidden">
-                <div 
-                  className={`h-full transition-all ${isOverLimit ? 'bg-yellow-300' : 'bg-white'}`}
-                  style={{ width: `${Math.min(expensePercentage, 100)}%` }}
-                ></div>
-              </div>
-              <div className="text-xs mt-1 opacity-75">
-                Limit: {settings.spendingLimitPercentage}%
-              </div>
+              {isProfit ? 'Business is currently profitable for this period.' : 'Business is currently running at a loss for this period.'}
+            </div>
+            <div className="text-xs opacity-80 mt-2">
+              Income covers {incomeCoverage.toFixed(1)}% of total costs
             </div>
           </div>
         </div>
@@ -493,6 +668,7 @@ export default function ExpensesPage({ currentUser }) {
             <thead className="bg-muted/50 border-b border-border">
               <tr>
                 <th className="px-6 py-3 text-left text-sm font-semibold text-foreground">Date</th>
+                <th className="px-6 py-3 text-left text-sm font-semibold text-foreground">Type</th>
                 <th className="px-6 py-3 text-left text-sm font-semibold text-foreground">Category</th>
                 <th className="px-6 py-3 text-left text-sm font-semibold text-foreground">Description</th>
                 <th className="px-6 py-3 text-right text-sm font-semibold text-foreground">Amount</th>
@@ -500,55 +676,70 @@ export default function ExpensesPage({ currentUser }) {
               </tr>
             </thead>
             <tbody>
-              {filteredExpenses.length > 0 ? (
-                filteredExpenses.map((expense, idx) => (
-                  <tr key={expense.id} className={idx % 2 === 0 ? "bg-card" : "bg-muted/20 hover:bg-muted/40 transition-colors"}>
+              {combinedEntries.length > 0 ? (
+                combinedEntries.map((entry, idx) => (
+                  <tr key={`${entry._source}-${entry.id || idx}`} className={idx % 2 === 0 ? "bg-card" : "bg-muted/20 hover:bg-muted/40 transition-colors"}>
                     <td className="px-6 py-4 text-sm">
                       <div className="font-medium text-foreground">
-                        {new Date(expense.date).toLocaleDateString()}
+                        {new Date(entry._displayDate).toLocaleDateString()}
                       </div>
                       <div className="text-xs text-muted-foreground">
-                        {new Date(expense.date).toLocaleTimeString()}
+                        {new Date(entry._displayDate).toLocaleTimeString()}
                       </div>
+                    </td>
+                    <td className="px-6 py-4 text-sm">
+                      <span className={`px-2 py-1 rounded-lg text-xs font-semibold ${
+                        entry._source === 'tracker'
+                          ? 'bg-blue-500/10 text-blue-600 dark:text-blue-400'
+                          : entry._source === 'supplier'
+                            ? 'bg-amber-500/10 text-amber-600 dark:text-amber-400'
+                            : 'bg-fuchsia-500/10 text-fuchsia-600 dark:text-fuchsia-400'
+                      }`}>
+                        {entry._source === 'tracker' ? 'Expense' : entry._source === 'supplier' ? 'Stock' : 'Salary/Other'}
+                      </span>
                     </td>
                     <td className="px-6 py-4 text-sm">
                       <span className="px-2 py-1 bg-primary/10 text-primary rounded-lg text-xs font-semibold">
-                        {expense.category}
+                        {entry._category}
                       </span>
                     </td>
                     <td className="px-6 py-4 text-sm text-foreground">
-                      {expense.description}
+                      {entry._description}
                     </td>
                     <td className="px-6 py-4 text-right text-sm">
                       <span className="font-semibold text-destructive">
-                        {BUSINESS_INFO.currency} {expense.amount.toLocaleString()}
+                        {BUSINESS_INFO.currency} {entry._amount.toLocaleString()}
                       </span>
                     </td>
                     <td className="px-6 py-4 text-center text-sm">
                       <div className="flex gap-2 justify-center">
-                        <button
-                          onClick={() => {
-                            setSelectedExpense(expense)
-                            setShowEditModal(true)
-                          }}
-                          className="px-3 py-1 bg-secondary/10 hover:bg-secondary/20 text-secondary rounded-lg transition-colors text-xs font-semibold"
-                        >
-                          Edit
-                        </button>
-                        <button
-                          onClick={() => handleDeleteExpense(expense.id)}
-                          className="px-3 py-1 bg-destructive/10 hover:bg-destructive/20 text-destructive rounded-lg transition-colors text-xs font-semibold"
-                        >
-                          Delete
-                        </button>
+                        {canEditExpenses && entry._editable && (
+                          <button
+                            onClick={() => {
+                              setSelectedExpense(entry)
+                              setShowEditModal(true)
+                            }}
+                            className="px-3 py-1 bg-secondary/10 hover:bg-secondary/20 text-secondary rounded-lg transition-colors text-xs font-semibold"
+                          >
+                            Edit
+                          </button>
+                        )}
+                        {canEditExpenses && entry._editable && (
+                          <button
+                            onClick={() => handleDeleteExpense(entry.id)}
+                            className="px-3 py-1 bg-destructive/10 hover:bg-destructive/20 text-destructive rounded-lg transition-colors text-xs font-semibold"
+                          >
+                            Delete
+                          </button>
+                        )}
                       </div>
                     </td>
                   </tr>
                 ))
               ) : (
                 <tr>
-                  <td colSpan="5" className="px-6 py-8 text-center text-muted-foreground">
-                    {searchTerm ? 'No expenses found matching your search' : 'No expenses yet. Add your first expense!'}
+                  <td colSpan="6" className="px-6 py-8 text-center text-muted-foreground">
+                    {searchTerm ? 'No entries found matching your search' : 'No cost entries yet for this period.'}
                   </td>
                 </tr>
               )}

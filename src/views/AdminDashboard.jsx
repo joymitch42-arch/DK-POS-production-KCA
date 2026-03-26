@@ -23,6 +23,9 @@ import { addChangeListener } from "../lib/realtimeSync"
 
 export default function AdminDashboard({ currentUser, onPageChange }) {
   const { selectedBranchId, branches } = useBranchContext()
+  const getTransactionTimestamp = (transaction) => (
+    transaction?.timestamp || transaction?.createdAt || transaction?.created_at || null
+  )
   const [dashboardData, setDashboardData] = useState({
     cashCollected: 0,
     mpesaCollected: 0,
@@ -92,7 +95,10 @@ export default function AdminDashboard({ currentUser, onPageChange }) {
         // Filter transactions since 6 AM today (daily reset — business day boundary)
         const cutoffTime = getBusinessDayCutoff()
         const filteredDateTransactions = transactions.filter(t => {
-          const transTime = new Date(t.timestamp).getTime()
+          const transactionTimestamp = getTransactionTimestamp(t)
+          if (!transactionTimestamp) return false
+          const transTime = new Date(transactionTimestamp).getTime()
+          if (Number.isNaN(transTime)) return false
           return transTime > cutoffTime
         })
         
@@ -158,9 +164,28 @@ export default function AdminDashboard({ currentUser, onPageChange }) {
         // Format recent transactions for selected date (last 5)
         // But pass ALL transactions to RecentTransactions for time filters to work
         const allFormattedTransactions = transactions
-          .sort((a, b) => new Date(b.timestamp) - new Date(a.timestamp))
+          .sort((a, b) => {
+            const bTime = new Date(getTransactionTimestamp(b) || 0).getTime()
+            const aTime = new Date(getTransactionTimestamp(a) || 0).getTime()
+            return bTime - aTime
+          })
           .map(t => {
-            const timeDiff = Date.now() - new Date(t.timestamp).getTime()
+            const transactionTimestamp = getTransactionTimestamp(t)
+            const transactionTime = new Date(transactionTimestamp || 0).getTime()
+            if (Number.isNaN(transactionTime)) {
+              return {
+                id: t.id,
+                type: t.paymentMethod === 'mpesa' ? 'M-Pesa' : 
+                      t.paymentMethod === 'credit' ? 'Credit' :
+                      t.paymentMethod === 'split' ? 'Split Payment' : 'Cash',
+                amount: t.total,
+                time: 'Unknown time',
+                items: t.itemCount,
+                cashier: t.cashier || 'System',
+                cashierId: t.cashierId
+              }
+            }
+            const timeDiff = Date.now() - transactionTime
             const minutes = Math.floor(timeDiff / 60000)
             const hours = Math.floor(minutes / 60)
             const days = Math.floor(hours / 24)

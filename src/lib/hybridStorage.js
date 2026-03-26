@@ -184,9 +184,9 @@ const TABLE_CORE_FIELDS = {
 
 // Core fields for item tables (join tables that link to parent records)
 const ITEM_FIELDS = {
-  purchase_order_items: ['purchase_order_id', 'product_id', 'product_name', 'quantity', 'cost_price', 'total'],
+  purchase_order_items: ['purchase_order_id', 'product_id', 'product_name', 'sku', 'quantity', 'cost_price', 'total'],
   goods_received_items: ['grn_id', 'product_id', 'product_name', 'quantity_ordered', 'quantity_received', 'unit_price'],
-  transaction_items: ['transaction_id', 'product_id', 'product_name', 'quantity', 'unit_price', 'cost_price', 'vat_amount'],
+  transaction_items: ['transaction_id', 'product_id', 'product_name', 'sku', 'quantity', 'unit_price', 'cost_price', 'vat_amount'],
 }
 
 /**
@@ -553,6 +553,12 @@ export const hybridReadAll = async (storeName) => {
     if (isIndexedDBAvailable() && adminId) {
       let cachedData = await getIndexedDBItems(storeName, adminId)
       if (cachedData && cachedData.length > 0) {
+        // Filter out soft-deleted items from IndexedDB cache
+        const beforeFilter = cachedData.length
+        cachedData = cachedData.filter(item => !item.deletedAt && !item.deleted_at)
+        if (cachedData.length < beforeFilter) {
+          slog(`🗑️ ${storeName}: Filtered out ${beforeFilter - cachedData.length} soft-deleted items from IndexedDB`)
+        }
         slog(`⚡ ${storeName}: Instant load from IndexedDB (${cachedData.length} items)`)
         
         // Enrich transactions with cashier names from users table
@@ -973,6 +979,20 @@ const refreshFromSupabase = async (storeName, adminId) => {
             const supabaseIds = new Set(camelCaseData.map(item => item.id))
             const localOnlyItems = localData.filter(item => !supabaseIds.has(item.id))
             
+            // Preserve locally soft-deleted items that haven't synced yet
+            // These items exist in Supabase (not filtered by deleted_at=null yet)
+            // but are marked deleted locally - don't let the refresh overwrite the deletion
+            const locallyDeletedItems = localData.filter(item => 
+              supabaseIds.has(item.id) && (item.deletedAt || item._isPendingSync)
+            )
+            if (locallyDeletedItems.length > 0) {
+              slog(`🗑️ ${storeName}: Preserving ${locallyDeletedItems.length} locally deleted/pending items during refresh`)
+              // Remove these from the Supabase data and use the local version instead
+              const locallyDeletedIds = new Set(locallyDeletedItems.map(item => item.id))
+              camelCaseData = camelCaseData.filter(item => !locallyDeletedIds.has(item.id))
+              camelCaseData = [...locallyDeletedItems, ...camelCaseData]
+            }
+            
             if (localOnlyItems.length > 0) {
               slog(`🔄 ${storeName}: Merging ${localOnlyItems.length} local-only records with ${camelCaseData.length} from Supabase`)
               // Add local-only items to the result (newest first)
@@ -1165,15 +1185,14 @@ export const hybridDelete = async (storeName, id) => {
     if (storage === 'supabase') {
       const tableName = STORE_TO_TABLE_MAP[storeName] || storeName
       
-      const fields = TABLE_CORE_FIELDS[storeName] 
-        ? ['id', 'admin_id', 'created_at', 'updated_at', 'deleted_at', ...TABLE_CORE_FIELDS[storeName]].join(',')
+      const fields = TABLE_CORE_FIELDS[tableName] 
+        ? ['id', 'admin_id', 'created_at', 'updated_at', 'deleted_at', ...TABLE_CORE_FIELDS[tableName]].join(',')
         : '*'
       
       const { data, error } = await supabase
         .from(tableName)
         .update({
           deleted_at: new Date().toISOString(),
-          deleted_by: currentUser?.id,
         })
         .eq('id', id)
         .select(fields)
@@ -1181,12 +1200,13 @@ export const hybridDelete = async (storeName, id) => {
       
       if (error) throw error
       
-      // Update cache
+      // Update cache — convert to camelCase so IndexedDB is consistent with UI
+      const camelData = snakeToCamel(data)
       if (isIndexedDBAvailable() && adminId) {
-        await putIndexedDBItem(storeName, adminId, data)
+        await putIndexedDBItem(storeName, adminId, camelData)
       }
       
-      return data
+      return camelData
     } else if (storage === 'indexeddb') {
       if (!adminId) throw new Error('No adminId available for offline delete')
       
@@ -1459,10 +1479,34 @@ const syncToSupabase = async (dataObject, adminId, changedIds = null) => {
     'transactions',        // Depends on customers - MUST come after customers
   ]
   
+  // FIX: Map table_name (snake_case) to storeName (camelCase) for dataObject access
+  const TABLE_TO_STORE_MAP = {
+    'purchase_orders': 'purchaseOrders',
+    'goods_received_notes': 'goodsReceivedNotes',
+    'supplier_payments': 'supplierPayments',
+    'stock_adjustments': 'stockAdjustments',
+    'suppliers': 'suppliers',
+    'customers': 'customers',
+    'inventory': 'inventory',
+    'branches': 'branches',
+    'expenses': 'expenses',
+    'transactions': 'transactions',
+  }
+  
   // Write each store to Supabase in dependency order
-  for (const storeName of SYNC_ORDER) {
+  for (const tableName of SYNC_ORDER) {
+    // Convert table_name to storeName (snake_case to camelCase)
+    const storeName = TABLE_TO_STORE_MAP[tableName] || tableName
     let items = dataObject[storeName]
+    console.log(`🔍 Checking ${tableName} → ${storeName}:`, { 
+      hasItems: !!items, 
+      isArray: Array.isArray(items), 
+      length: items?.length,
+      firstItem: items?.[0]?.id?.substring(0, 8)
+    })
+    
     if (!items || storeName === 'settings' || storeName === 'lastSync' || !Array.isArray(items) || items.length === 0) {
+      console.log(`⏭️  Skipping ${tableName} (no items or invalid)`)
       continue
     }
     
@@ -1477,11 +1521,8 @@ const syncToSupabase = async (dataObject, adminId, changedIds = null) => {
     
     if (items.length === 0) continue
     
-    const tableName = STORE_TO_TABLE_MAP[storeName]
-    if (!tableName) {
-      swarn(`⚠️ No table mapping for ${storeName}`)
-      continue
-    }
+    // tableName is already from SYNC_ORDER (Supabase table name)
+    // storeName is the camelCase version for dataObject access
     
     try {
       // Handle special cases for normalized tables
@@ -1660,7 +1701,12 @@ const syncToSupabase = async (dataObject, adminId, changedIds = null) => {
             const validPOs = items.filter(po => isValidUUID(po.id))
             const skippedPOs = items.filter(po => !isValidUUID(po.id))
             
-            // Skip legacy numeric IDs silently
+            if (validPOs.length > 0) {
+              console.log(`🔄 Syncing ${validPOs.length} purchase orders to Supabase:`, validPOs.map(po => `${po.poNumber} (${po.status})`).join(', '))
+            }
+            if (skippedPOs.length > 0) {
+              console.log(`⏭️ Skipping ${skippedPOs.length} legacy POs with numeric IDs`)
+            }
             
             for (const po of validPOs) {
               // Convert to snake_case and filter to only allowed fields
@@ -1680,13 +1726,25 @@ const syncToSupabase = async (dataObject, adminId, changedIds = null) => {
               poData.admin_id = adminId
               poData.created_at = po.createdAt || po.created_at || new Date().toISOString()
               poData.updated_at = new Date().toISOString()
+              // Include deleted_at if present (soft-delete sync)
+              if (poDataRaw.deleted_at) poData.deleted_at = poDataRaw.deleted_at
               
               // CRITICAL: supplier_id is NOT NULL in Supabase! 
               // If missing, sync will fail - PO will remain local-only
               if (poData.supplier_id === '' || poData.supplier_id === undefined || poData.supplier_id === null) {
-                swarn(`⚠️ PO ${po.poNumber || po.id} missing supplier_id (NOT NULL in DB) - skipping Supabase sync`)
+                console.error(`❌ PO ${po.poNumber || po.id} missing supplier_id (NOT NULL in DB) - skipping Supabase sync`)
+                console.error(`   Full PO data:`, { id: po.id, poNumber: po.poNumber, supplierId: po.supplierId, supplier_id: poData.supplier_id })
                 continue // Skip this PO - cannot sync without supplier
               }
+              
+              // DEBUG: Log PO being synced
+              console.log(`🔄 Syncing PO ${po.poNumber || po.id} to Supabase`, {
+                id: po.id,
+                poNumber: po.poNumber,
+                status: po.status,
+                supplier_id: poData.supplier_id,
+                hasItems: po.items?.length || 0
+              })
               
               // Ensure date fields are null not empty string (Supabase rejects "" for date columns)
               if (poData.order_date === '' || poData.order_date === undefined) {
@@ -1706,15 +1764,27 @@ const syncToSupabase = async (dataObject, adminId, changedIds = null) => {
                 .upsert(poData, { onConflict: 'id' })
                 .select(poFields)
               
-              // Only log actual errors (not empty error objects from Supabase)
-              if (poError && poError.message) {
-                console.error(`❌ PO sync failed ${po.id}:`, poError.message)
+              // Log ALL errors with full details
+              if (poError) {
+                const errorMsg = poError?.message || poError?.msg || 'Unknown error'
+                const errorCode = poError?.code || 'NO_CODE'
+                const errorDetails = poError?.details || 'No details'
+                const errorHint = poError?.hint || 'No hint'
+                
+                console.error(`❌ PO sync failed ${po.poNumber || po.id}: ${errorMsg}`)
+                console.error(`   Error code: ${errorCode}`)
+                console.error(`   Details: ${errorDetails}`)
+                console.error(`   Hint: ${errorHint}`)
+                console.error(`   Full error:`, JSON.stringify(poError, null, 2))
+                console.error(`   PO data sent:`, JSON.stringify(poData, null, 2))
                 continue
               }
               
               // Log success
               if (poResult && poResult.length > 0) {
-                slog(`✅ PO ${po.poNumber || po.id} synced`)
+                console.log(`✅ PO ${po.poNumber || po.id} synced to Supabase (status: ${poResult[0].status})`)
+              } else {
+                console.warn(`⚠️ PO ${po.poNumber || po.id} sync returned no result (might still have succeeded)`)
               }
               
               // Handle purchase order items in normalized table
@@ -1739,16 +1809,19 @@ const syncToSupabase = async (dataObject, adminId, changedIds = null) => {
                     productId = null
                   }
                   
+                  const quantity = item.quantity || 0
+                  const costPrice = item.costPrice || item.unitPrice || item.price || 0
+                  const total = quantity * costPrice
+                  
                   return {
                     admin_id: adminId, // Required for RLS!
                     purchase_order_id: po.id,
                     product_id: productId,
                     product_name: item.productName || item.name || 'Unknown Product',
                     sku: item.sku || '',
-                    quantity: item.quantity || 0,
-                    unit_price: item.unitPrice || item.costPrice || item.price || 0,
-                    cost_price: item.costPrice || item.price || 0,
-                    // Note: 'total' is a GENERATED column (quantity * unit_price) - PostgreSQL calculates it automatically
+                    quantity: quantity,
+                    cost_price: costPrice,
+                    total: total, // NOT NULL constraint - must be explicitly sent
                     created_at: new Date().toISOString(),
                   }
                 })
@@ -1788,13 +1861,24 @@ const syncToSupabase = async (dataObject, adminId, changedIds = null) => {
               grnData.admin_id = adminId
               grnData.created_at = grn.createdAt || grn.created_at || new Date().toISOString()
               grnData.updated_at = new Date().toISOString()
+              // Include deleted_at if present (soft-delete sync)
+              if (grnDataRaw.deleted_at) grnData.deleted_at = grnDataRaw.deleted_at
               
               // CRITICAL: supplier_id is NOT NULL in Supabase!
               // If missing, sync will fail - GRN will remain local-only
               if (!grn.supplierId || !isValidUUID(grn.supplierId)) {
-                swarn(`⚠️ GRN ${grn.grnNumber || grn.id} missing valid supplier_id - skipping sync`)
+                console.error(`❌ GRN ${grn.grnNumber || grn.id} missing valid supplier_id - skipping sync`, {
+                  supplierId: grn.supplierId,
+                  hasItems: grn.items?.length || 0
+                })
                 continue
               }
+              
+              console.log(`🔄 Syncing GRN ${grn.grnNumber} to Supabase`, {
+                id: grn.id,
+                supplier_id: grnData.supplier_id,
+                poId: grn.purchaseOrderId || grn.poId
+              })
               
               // Ensure date fields are null not empty string (Supabase rejects "" for date columns)
               if (grnData.received_date === '' || grnData.received_date === undefined) {
@@ -1808,15 +1892,23 @@ const syncToSupabase = async (dataObject, adminId, changedIds = null) => {
                 .upsert(grnData, { onConflict: 'id' })
                 .select(grnFields)
               
-              // Only log actual errors (not empty error objects from Supabase)
-              if (grnError && grnError.message) {
-                console.error(`❌ GRN sync failed ${grn.id}:`, grnError.message)
+              // Log ALL errors (even empty objects)
+              if (grnError) {
+                console.error(`❌ GRN sync failed ${grn.grnNumber || grn.id}:`, {
+                  message: grnError.message,
+                  code: grnError.code,
+                  details: grnError.details,
+                  fullError: JSON.stringify(grnError)
+                })
+                console.error(`   GRN data that failed:`, grnData)
                 continue
               }
               
               // Log success
               if (grnResult && grnResult.length > 0) {
-                slog(`✅ GRN ${grn.grnNumber || grn.id} synced`)
+                console.log(`✅ GRN ${grn.grnNumber || grn.id} synced to Supabase`)
+              } else {
+                console.warn(`⚠️ GRN ${grn.grnNumber || grn.id} sync returned no result`)
               }
               
               // Handle goods received items in normalized table
@@ -1844,10 +1936,9 @@ const syncToSupabase = async (dataObject, adminId, changedIds = null) => {
                     grn_id: grn.id,
                     product_id: productId,
                     product_name: item.productName || item.name || 'Unknown Product',
-                    sku: item.sku || '',
                     quantity_ordered: item.orderedQuantity || 0,
                     quantity_received: item.receivedQuantity || 0,
-                    unit_price: item.unitPrice || 0,
+                    unit_price: item.unitPrice || item.costPrice || item.price || 0,
                     created_at: new Date().toISOString(),
                   }
                 })
@@ -1882,7 +1973,7 @@ const syncToSupabase = async (dataObject, adminId, changedIds = null) => {
               const filteredData = allowedFields.length > 0
                 ? Object.fromEntries(
                     Object.entries(data).filter(([key]) => 
-                      allowedFields.includes(key) || key === 'id' || key === 'admin_id' || key === 'created_at' || key === 'updated_at'
+                      allowedFields.includes(key) || key === 'id' || key === 'admin_id' || key === 'created_at' || key === 'updated_at' || key === 'deleted_at'
                     )
                   )
                 : data
@@ -1891,7 +1982,12 @@ const syncToSupabase = async (dataObject, adminId, changedIds = null) => {
               // CRITICAL: Only clean fields that exist in filteredData - don't create new fields!
               const cleanedData = { ...filteredData }
               const dateFields = ['order_date', 'expected_delivery_date', 'expense_date', 'payment_date', 'received_date', 'loan_date', 'loan_due_date', 'cancelled_at', 'cancellation_requested_at']
-              const uuidFields = ['supplier_id', 'customer_id', 'product_id', 'inventory_id', 'purchase_order_id', 'branch_id', 'created_by', 'cancelled_by_user_id']
+              const uuidFields = ['supplier_id', 'customer_id', 'product_id', 'inventory_id', 'purchase_order_id', 'branch_id', 'created_by', 'cancelled_by_user_id', 'recorded_by', 'adjusted_by', 'user_id']
+
+              if ('recorded_by' in cleanedData) {
+                const fallbackRecordedBy = item.recordedById || item.recorded_by || item.createdBy || item.userId || null
+                cleanedData.recorded_by = isValidUUID(fallbackRecordedBy) ? fallbackRecordedBy : null
+              }
               
               dateFields.forEach(field => {
                 if (field in cleanedData && (cleanedData[field] === '' || cleanedData[field] === undefined)) {
@@ -1899,10 +1995,17 @@ const syncToSupabase = async (dataObject, adminId, changedIds = null) => {
                 }
               })
               uuidFields.forEach(field => {
-                if (field in cleanedData && (cleanedData[field] === '' || cleanedData[field] === undefined)) {
+                if (field in cleanedData && (cleanedData[field] === '' || cleanedData[field] === undefined || (cleanedData[field] !== null && !isValidUUID(cleanedData[field])))) {
                   cleanedData[field] = null
                 }
               })
+              // SKU/barcode: NOT NULL + UNIQUE in DB — use item ID as fallback to satisfy both constraints
+              if ('sku' in cleanedData && (!cleanedData.sku || cleanedData.sku === '')) {
+                cleanedData.sku = cleanedData.id || item.id || crypto.randomUUID()
+              }
+              if ('barcode' in cleanedData && (!cleanedData.barcode || cleanedData.barcode === '')) {
+                cleanedData.barcode = null
+              }
               
               return {
                 ...cleanedData,
@@ -1911,16 +2014,107 @@ const syncToSupabase = async (dataObject, adminId, changedIds = null) => {
                 updated_at: new Date().toISOString(),
               }
             })
+
+            // Prevent poison retries for supplier payments with unrecoverable required fields.
+            // Keep records local-first, but skip invalid cloud writes that would always 400.
+            const upsertItems = tableName === 'supplier_payments'
+              ? itemsData.filter((syncItem) => {
+                  const issues = []
+
+                  if (!isValidUUID(syncItem.supplier_id)) issues.push('supplier_id')
+
+                  const amount = Number(syncItem.amount)
+                  if (!Number.isFinite(amount) || amount <= 0) issues.push('amount')
+                  else syncItem.amount = amount
+
+                  if (!syncItem.payment_date || Number.isNaN(Date.parse(syncItem.payment_date))) {
+                    issues.push('payment_date')
+                  } else {
+                    syncItem.payment_date = new Date(syncItem.payment_date).toISOString().split('T')[0]
+                  }
+
+                  if (!isValidUUID(syncItem.admin_id)) issues.push('admin_id')
+
+                  if (issues.length > 0) {
+                    swarn(`⚠️ supplierPayments: skipping cloud sync for ${syncItem.id} (invalid: ${issues.join(', ')})`)
+                    return false
+                  }
+                  return true
+                })
+              : itemsData
+
+            if (tableName === 'supplier_payments' && upsertItems.length === 0 && itemsData.length > 0) {
+              swarn('⚠️ supplierPayments: no valid records ready for cloud sync (kept locally)')
+              continue
+            }
             
             const { error: upsertError } = await supabase
               .from(tableName)
-              .upsert(itemsData, { onConflict: 'id' })
+              .upsert(upsertItems, { onConflict: 'id' })
             
-            // Only log actual errors
+            // If batch fails due to unique constraint (e.g. SKU), retry individually with merge
             if (upsertError && upsertError.message) {
-              console.error(`❌ ${storeName} sync failed:`, upsertError.message)
-            } else if (validItems.length > 0) {
-              slog(`✅ Synced ${validItems.length} ${storeName}`)
+              if (upsertError.code === '23505') {
+                console.warn(`⚠️ ${storeName} batch upsert hit unique constraint, syncing individually...`)
+                let successCount = 0
+                for (const item of upsertItems) {
+                  // Try normal upsert first
+                  const { error: singleError } = await supabase
+                    .from(tableName)
+                    .upsert(item, { onConflict: 'id' })
+                  if (singleError && singleError.code === '23505') {
+                    // SKU conflict: find existing row by sku and update it instead
+                    if (item.sku && tableName === 'inventory') {
+                      const { error: updateError } = await supabase
+                        .from(tableName)
+                        .update({ quantity: item.quantity, cost_price: item.cost_price, selling_price: item.selling_price, updated_at: item.updated_at })
+                        .eq('sku', item.sku)
+                        .eq('admin_id', item.admin_id)
+                      if (!updateError) { successCount++; continue }
+                      console.error(`❌ ${storeName} SKU update failed for ${item.sku}:`, updateError.message)
+                    } else {
+                      console.error(`❌ ${storeName} individual sync failed for ${item.id}:`, singleError.message)
+                    }
+                  } else if (singleError) {
+                    console.error(`❌ ${storeName} individual sync failed for ${item.id}:`, singleError.message)
+                  } else {
+                    successCount++
+                  }
+                }
+                if (successCount > 0) slog(`✅ Synced ${successCount}/${upsertItems.length} ${storeName} (individual)`)
+              } else {
+                console.error(`❌ ${storeName} sync failed:`, upsertError.message)
+                // RETRY: For UUID validation errors, sanitize bad UUID values and retry individually.
+                // This handles records where a non-UUID value (e.g., user display name "Mitchel")
+                // was stored in a UUID column (e.g., recorded_by) before source-side validation
+                // was added. Pre-processing already handles new records; this catches any that slip through.
+                if (upsertError.message && upsertError.message.includes('invalid input syntax for type uuid')) {
+                  swarn(`⚠️ ${storeName}: UUID validation error — retrying with sanitized fields...`)
+                  const retryUuidFields = ['supplier_id', 'customer_id', 'product_id', 'inventory_id',
+                    'purchase_order_id', 'branch_id', 'created_by', 'cancelled_by_user_id',
+                    'recorded_by', 'adjusted_by', 'user_id']
+                  let retrySynced = 0
+                  for (const syncItem of upsertItems) {
+                    const sanitized = { ...syncItem }
+                    retryUuidFields.forEach(f => {
+                      if (f in sanitized && sanitized[f] !== null && sanitized[f] !== undefined && !isValidUUID(sanitized[f])) {
+                        sanitized[f] = null
+                      }
+                    })
+                    const { error: retryErr } = await supabase
+                      .from(tableName)
+                      .upsert(sanitized, { onConflict: 'id' })
+                    if (!retryErr) {
+                      retrySynced++
+                    } else {
+                      console.error(`❌ ${storeName} sanitized retry failed for ${syncItem.id}:`, retryErr.message)
+                    }
+                  }
+                  if (retrySynced > 0) slog(`✅ ${storeName} sanitized retry synced ${retrySynced}/${upsertItems.length} records`)
+                }
+              }
+            } else if (upsertItems.length > 0) {
+              slog(`✅ Synced ${upsertItems.length} ${storeName}`)
             }
           }
         } catch (err) {

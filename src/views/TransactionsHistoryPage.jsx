@@ -25,6 +25,9 @@ const TRANSACTION_ID_DISPLAY_LENGTH = 8
 
 export default function TransactionsHistoryPage({ currentUser }) {
   const { branches, selectedBranchId, isAdmin } = useBranchContext()
+  const getTransactionTimestamp = (transaction) => (
+    transaction?.timestamp || transaction?.createdAt || transaction?.created_at || null
+  )
   const [transactions, setTransactions] = useState([])
   const [selectedTransaction, setSelectedTransaction] = useState(null)
   const [showTrashBin, setShowTrashBin] = useState(false)
@@ -693,14 +696,21 @@ export default function TransactionsHistoryPage({ currentUser }) {
         const start = getDateRangeStart('custom', customStartDate)
         const end = getDateRangeEnd(customEndDate)
         filtered = filtered.filter(t => {
-          const date = new Date(t.timestamp)
+          const transactionTimestamp = getTransactionTimestamp(t)
+          if (!transactionTimestamp) return false
+          const date = new Date(transactionTimestamp)
+          if (Number.isNaN(date.getTime())) return false
           return date >= start && date <= end
         })
       }
       // Filter by date (if set) — uses business day boundary (6 AM – 6 AM)
       else if (filterDate) {
         const beforeDate = filtered.length
-        filtered = filtered.filter(t => isInBusinessDay(t.timestamp, filterDate))
+        filtered = filtered.filter(t => {
+          const transactionTimestamp = getTransactionTimestamp(t)
+          if (!transactionTimestamp) return false
+          return isInBusinessDay(transactionTimestamp, filterDate)
+        })
         console.log(`After date filter (${filterDate}):`, filtered.length, `(removed ${beforeDate - filtered.length})`)
         if (filtered.length === 0 && beforeDate > 0) {
           console.log('⚠️ All transactions removed by date filter. Check if date is correct.')
@@ -710,7 +720,10 @@ export default function TransactionsHistoryPage({ currentUser }) {
       // Filter by time (only if enabled AND date is selected)
       if (useTimeFilter && filterDate && startTime && endTime) {
         filtered = filtered.filter(t => {
-          const transDate = new Date(t.timestamp)
+          const transactionTimestamp = getTransactionTimestamp(t)
+          if (!transactionTimestamp) return false
+          const transDate = new Date(transactionTimestamp)
+          if (Number.isNaN(transDate.getTime())) return false
           const transTime = String(transDate.getHours()).padStart(2, '0') + ':' + String(transDate.getMinutes()).padStart(2, '0')
           return transTime >= startTime && transTime <= endTime
         })
@@ -722,23 +735,48 @@ export default function TransactionsHistoryPage({ currentUser }) {
     if (currentUser?.role !== 'admin' && !(currentUser?.role === 'cashier' && selectedShiftId !== 'all')) {
       // Specific date filter (from date picker) — uses business day boundary
       if (filterDate) {
-        filtered = filtered.filter(t => isInBusinessDay(t.timestamp, filterDate))
+        filtered = filtered.filter(t => {
+          const transactionTimestamp = getTransactionTimestamp(t)
+          if (!transactionTimestamp) return false
+          return isInBusinessDay(transactionTimestamp, filterDate)
+        })
       }
       // Preset date filters
       else if (dateFilter === 'today') {
         const startOfDay = getBusinessDayStart()
-        filtered = filtered.filter(t => new Date(t.timestamp) >= startOfDay)
+        filtered = filtered.filter(t => {
+          const transactionTimestamp = getTransactionTimestamp(t)
+          if (!transactionTimestamp) return false
+          const txDate = new Date(transactionTimestamp)
+          if (Number.isNaN(txDate.getTime())) return false
+          return txDate >= startOfDay
+        })
       } else if (dateFilter === 'week') {
         const weekStart = getDateRangeStart('week')
-        filtered = filtered.filter(t => new Date(t.timestamp) >= weekStart)
+        filtered = filtered.filter(t => {
+          const transactionTimestamp = getTransactionTimestamp(t)
+          if (!transactionTimestamp) return false
+          const txDate = new Date(transactionTimestamp)
+          if (Number.isNaN(txDate.getTime())) return false
+          return txDate >= weekStart
+        })
       } else if (dateFilter === 'month') {
         const monthStart = getDateRangeStart('month')
-        filtered = filtered.filter(t => new Date(t.timestamp) >= monthStart)
+        filtered = filtered.filter(t => {
+          const transactionTimestamp = getTransactionTimestamp(t)
+          if (!transactionTimestamp) return false
+          const txDate = new Date(transactionTimestamp)
+          if (Number.isNaN(txDate.getTime())) return false
+          return txDate >= monthStart
+        })
       } else if (dateFilter === 'custom' && customStartDate && customEndDate) {
         const start = getDateRangeStart('custom', customStartDate)
         const end = getDateRangeEnd(customEndDate)
         filtered = filtered.filter(t => {
-          const date = new Date(t.timestamp)
+          const transactionTimestamp = getTransactionTimestamp(t)
+          if (!transactionTimestamp) return false
+          const date = new Date(transactionTimestamp)
+          if (Number.isNaN(date.getTime())) return false
           return date >= start && date <= end
         })
       }
@@ -751,7 +789,10 @@ export default function TransactionsHistoryPage({ currentUser }) {
           const month = parseInt(parts[1])
           if (!isNaN(year) && !isNaN(month)) {
             filtered = filtered.filter(t => {
-              const date = new Date(t.timestamp)
+              const transactionTimestamp = getTransactionTimestamp(t)
+              if (!transactionTimestamp) return false
+              const date = new Date(transactionTimestamp)
+              if (Number.isNaN(date.getTime())) return false
               return date.getFullYear() === year && 
                      date.getMonth() === month - 1
             })
@@ -845,7 +886,10 @@ export default function TransactionsHistoryPage({ currentUser }) {
   const availableMonths = useMemo(() => {
     const months = new Set()
     transactions.forEach(t => {
-      const date = new Date(t.timestamp)
+      const transactionTimestamp = getTransactionTimestamp(t)
+      if (!transactionTimestamp) return
+      const date = new Date(transactionTimestamp)
+      if (Number.isNaN(date.getTime())) return
       const monthKey = `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}`
       months.add(monthKey)
     })

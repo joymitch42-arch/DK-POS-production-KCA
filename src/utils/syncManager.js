@@ -33,6 +33,76 @@ let syncState = {
 
 // Sync listeners (for UI updates)
 const syncListeners = []
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+
+const isValidUUID = (value) => typeof value === 'string' && UUID_PATTERN.test(value)
+
+const toSnakeCase = (value) => value.replace(/[A-Z]/g, letter => `_${letter.toLowerCase()}`)
+
+const keysToSnakeCase = (obj = {}) => {
+  const result = {}
+  Object.entries(obj).forEach(([key, val]) => {
+    result[toSnakeCase(key)] = val
+  })
+  return result
+}
+
+const normalizeQueuedPayload = (tableName, payload) => {
+  const normalized = keysToSnakeCase(payload || {})
+
+  // Remove client-only flags if they exist in payload
+  delete normalized._is_pending_sync
+
+  // Normalize common aliases
+  if (!normalized.admin_id && normalized.adminid) normalized.admin_id = normalized.adminid
+  if (!normalized.branch_id && normalized.branchid) normalized.branch_id = normalized.branchid
+
+  if (tableName === 'supplier_payments') {
+    if (!normalized.reference_number) {
+      normalized.reference_number = normalized.reference || normalized.payment_reference || null
+    }
+
+    if (!normalized.recorded_by && isValidUUID(normalized.recorded_by_id)) {
+      normalized.recorded_by = normalized.recorded_by_id
+    }
+    if (normalized.recorded_by && !isValidUUID(normalized.recorded_by)) {
+      normalized.recorded_by = null
+    }
+    delete normalized.recorded_by_id
+
+    if (normalized.payment_date) {
+      const parsed = Date.parse(normalized.payment_date)
+      if (!Number.isNaN(parsed)) {
+        normalized.payment_date = new Date(parsed).toISOString().split('T')[0]
+      }
+    }
+
+    if (normalized.amount !== undefined && normalized.amount !== null && normalized.amount !== '') {
+      const amount = Number(normalized.amount)
+      normalized.amount = Number.isFinite(amount) ? amount : normalized.amount
+    }
+
+    const issues = []
+    if (!isValidUUID(normalized.supplier_id)) issues.push('supplier_id')
+    if (!normalized.payment_date || Number.isNaN(Date.parse(normalized.payment_date))) issues.push('payment_date')
+    if (!Number.isFinite(Number(normalized.amount)) || Number(normalized.amount) <= 0) issues.push('amount')
+    if (!isValidUUID(normalized.admin_id)) issues.push('admin_id')
+
+    if (issues.length > 0) {
+      return {
+        blockSync: true,
+        reason: `Invalid required fields: ${issues.join(', ')}`,
+        data: normalized,
+      }
+    }
+  }
+
+  return {
+    blockSync: false,
+    reason: null,
+    data: normalized,
+  }
+}
 
 /**
  * Add sync status listener
@@ -153,6 +223,16 @@ export const processSyncQueue = async () => {
       } catch (error) {
         console.error(`Failed to sync operation ${item.id}:`, error)
         results.failed++
+
+        if (error?.message?.startsWith('SYNC_BLOCKED:')) {
+          await updateQueueItem(item.id, {
+            status: 'DEAD_LETTER',
+            retryCount: 3,
+            lastError: error.message,
+            blockedAt: Date.now(),
+          })
+          continue
+        }
         
         // Update retry count
         await updateQueueItem(item.id, {
@@ -206,7 +286,12 @@ const syncOperation = async (queueItem) => {
  */
 const syncCreate = async (tableName, data) => {
   // Remove temp ID and pending sync flag
-  const { id: tempId, _isPendingSync, ...cleanData } = data
+  const { id: tempId, _isPendingSync, ...rawData } = data
+  const { blockSync, reason, data: cleanData } = normalizeQueuedPayload(tableName, rawData)
+
+  if (blockSync) {
+    throw new Error(`SYNC_BLOCKED: ${reason}`)
+  }
   
   // Define fields to select based on table
   const tableFields = {
@@ -214,6 +299,7 @@ const syncCreate = async (tableName, data) => {
     transactions: 'id,transaction_type,total_amount,payment_method,customer_id,reference_number,notes,discount_amount,tax_amount,amount_paid,change_given,business_day_date,cashier_session_id,branch_id,admin_id,created_by,created_at,updated_at,deleted_at,split_payment,payment_status',
     customers: 'id,name,phone,email,address,credit_limit,current_balance,loan_amount,loan_date,loan_due_date,balance,branch_id,admin_id,created_at,updated_at,deleted_at',
     suppliers: 'id,name,contact_person,phone,email,address,payment_terms,credit_limit,current_balance,branch_id,admin_id,created_at,updated_at,deleted_at',
+    supplier_payments: 'id,supplier_id,payment_date,amount,payment_method,reference_number,notes,recorded_by,branch_id,admin_id,created_at,updated_at,deleted_at',
     expenses: 'id,category,amount,description,expense_date,receipt_url,receipt_number,vendor_name,branch_id,admin_id,created_by,deleted_by,created_at,updated_at,deleted_at',
     branches: 'id,name,code,address,phone,email,is_active,admin_id,created_at,updated_at,deleted_at'
   }
@@ -240,19 +326,26 @@ const syncCreate = async (tableName, data) => {
  * Sync UPDATE operation
  */
 const syncUpdate = async (tableName, id, data) => {
-  const { _isPendingSync, ...cleanData } = data
+  const { _isPendingSync, ...rawData } = data
+  const { blockSync, reason, data: cleanData } = normalizeQueuedPayload(tableName, rawData)
+
+  if (blockSync) {
+    throw new Error(`SYNC_BLOCKED: ${reason}`)
+  }
   
-  // Check for conflicts (version check)
-  const { data: serverData, error: fetchError } = await supabase
-    .from(tableName)
-    .select('version')
-    .eq('id', id)
-    .single()
-  
-  if (fetchError) throw fetchError
-  
-  if (serverData && data.version && serverData.version !== data.version) {
-    throw new Error('CONFLICT: Data was modified on server')
+  // Check for conflicts only when the local record actually carries a version.
+  if (data.version !== undefined && data.version !== null) {
+    const { data: serverData, error: fetchError } = await supabase
+      .from(tableName)
+      .select('version')
+      .eq('id', id)
+      .single()
+
+    if (fetchError) throw fetchError
+
+    if (serverData && serverData.version !== data.version) {
+      throw new Error('CONFLICT: Data was modified on server')
+    }
   }
   
   // Define fields to select based on table
@@ -261,6 +354,7 @@ const syncUpdate = async (tableName, id, data) => {
     transactions: 'id,transaction_type,total_amount,payment_method,customer_id,reference_number,notes,discount_amount,tax_amount,amount_paid,change_given,business_day_date,cashier_session_id,branch_id,admin_id,created_by,created_at,updated_at,deleted_at,split_payment,payment_status',
     customers: 'id,name,phone,email,address,credit_limit,current_balance,loan_amount,loan_date,loan_due_date,balance,branch_id,admin_id,created_at,updated_at,deleted_at',
     suppliers: 'id,name,contact_person,phone,email,address,payment_terms,credit_limit,current_balance,branch_id,admin_id,created_at,updated_at,deleted_at',
+    supplier_payments: 'id,supplier_id,payment_date,amount,payment_method,reference_number,notes,recorded_by,branch_id,admin_id,created_at,updated_at,deleted_at',
     expenses: 'id,category,amount,description,expense_date,receipt_url,receipt_number,vendor_name,branch_id,admin_id,created_by,deleted_by,created_at,updated_at,deleted_at',
     branches: 'id,name,code,address,phone,email,is_active,admin_id,created_at,updated_at,deleted_at'
   }
@@ -320,13 +414,47 @@ const updateQueueItem = async (id, updates) => {
 }
 
 /**
- * Update local references when temp ID is replaced with server ID
+ * Update local references when temp ID is replaced with server ID.
+ * Scans pending CREATE items in the sync queue and patches FK fields
+ * that still point to the old tempId (e.g. customer_id on transactions
+ * created while the customer was still offline).
  */
 const updateLocalReferences = async (tempId, serverId) => {
-  // TODO: Implement reference updating for related records
-  // Example: If a product with tempId was used in transactions,
-  // update those transaction_items to use serverId
-  console.log(`📝 Updating references: ${tempId} → ${serverId}`)
+  if (!tempId || !serverId || tempId === serverId) return
+
+  const queueStr = localStorage.getItem('mezani-sync-queue') || '[]'
+  const queue = JSON.parse(queueStr)
+
+  // FK fields that could carry a temp ID from another offline-created record.
+  // branch_id / admin_id are always real UUIDs from the authenticated session.
+  const FK_FIELDS = ['customer_id', 'supplier_id']
+
+  let changed = false
+  const updated = queue.map((item) => {
+    if (item.status !== 'PENDING' || item.operation !== 'CREATE') return item
+    const data = item.data
+    if (!data) return item
+
+    let patched = false
+    const newData = { ...data }
+    for (const field of FK_FIELDS) {
+      if (newData[field] === tempId) {
+        newData[field] = serverId
+        patched = true
+      }
+    }
+
+    if (patched) {
+      changed = true
+      return { ...item, data: newData }
+    }
+    return item
+  })
+
+  if (changed) {
+    localStorage.setItem('mezani-sync-queue', JSON.stringify(updated))
+    console.log(`📝 Updated references: ${tempId} → ${serverId}`)
+  }
 }
 
 /**

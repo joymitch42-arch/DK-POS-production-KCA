@@ -1,9 +1,10 @@
 "use client"
 
-import { useState, useEffect } from "react"
+import { useState, useEffect, useRef } from "react"
 import { toast } from "sonner"
 import TopBar from "../components/TopBar"
-import { readData, writeData, readSharedData, writeSharedData } from "../utils/storage"
+import { readSharedData, writeSharedData } from "../utils/storage"
+import { addChangeListener } from "../lib/realtimeSync"
 import { getAdminIdForStorage, getAllUsers } from "../utils/auth"
 import { BUSINESS_INFO } from "../lib/settings"
 import { useBranchContext } from "../contexts/BranchContext"
@@ -61,6 +62,58 @@ export default function SupplierPaymentsPage({ currentUser }) {
   const [selectedSupplier, setSelectedSupplier] = useState(null)
   const [filterSupplier, setFilterSupplier] = useState("all")
   const [staff, setStaff] = useState([]) // managers + cashiers for salary payments
+  const [allUsers, setAllUsers] = useState([])
+
+  // Ref for mount-only listeners to get fresh currentUser without re-registering
+  const currentUserRef = useRef(currentUser)
+  useEffect(() => { currentUserRef.current = currentUser }, [currentUser])
+
+  const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+  const isUuidValue = (value) => typeof value === 'string' && UUID_PATTERN.test(value)
+  const getCurrentUserDisplayName = () => currentUserRef.current?.name || currentUserRef.current?.email || 'Unknown User'
+
+  const normalizePaymentRecorder = (payment) => {
+    const recorderCandidate = payment.recordedById || payment.recorded_by || payment.recordedBy || null
+    const normalizedReference =
+      payment.reference ||
+      payment.referenceNumber ||
+      payment.reference_number ||
+      payment.paymentReference ||
+      payment.payment_reference ||
+      ''
+    return {
+      ...payment,
+      recordedById: isUuidValue(recorderCandidate) ? recorderCandidate : null,
+      recordedBy: isUuidValue(payment.recordedBy)
+        ? ''
+        : (payment.recordedBy || payment.recordedByName || payment.recordedByUser || payment.recorded_by_name || ''),
+      reference: normalizedReference
+    }
+  }
+
+  const getRecordedByDisplayName = (payment) => {
+    if (payment.recordedBy && !isUuidValue(payment.recordedBy)) {
+      return payment.recordedBy
+    }
+
+    if (payment.recordedByName) {
+      return payment.recordedByName
+    }
+
+    const recorderId = payment.recordedById || payment.recordedBy
+    if (recorderId && isUuidValue(recorderId)) {
+      const user = allUsers.find(u => (u.id || '').toLowerCase() === recorderId.toLowerCase())
+      if (user?.name) return user.name
+      if (user?.email) return user.email
+
+      const current = currentUserRef.current
+      if (current?.id && current.id.toLowerCase() === recorderId.toLowerCase()) {
+        return current.name || current.email || 'Unknown User'
+      }
+    }
+
+    return 'Unknown User'
+  }
 
   // Load data from storage
   useEffect(() => {
@@ -71,7 +124,7 @@ export default function SupplierPaymentsPage({ currentUser }) {
 
         const adminId = getAdminIdForStorage(currentUser)
         const sharedData = await readSharedData(adminId)
-        setSupplierPayments(sharedData.supplierPayments || [])
+        setSupplierPayments((sharedData.supplierPayments || []).map(normalizePaymentRecorder))
         setSuppliers(sharedData.suppliers || [])
         setPurchaseOrders(sharedData.purchaseOrders || [])
 
@@ -94,17 +147,28 @@ export default function SupplierPaymentsPage({ currentUser }) {
             // Reconstruct fields from surviving data for pre-migration records
             paymentCategory: e.paymentCategory || (e.category === 'Salaries' ? 'salary' : 'other'),
             payeeName: e.payeeName || e.vendorName || (e.description || '').replace(/^(Salary|Payment):\s*/, '') || 'Unknown',
-            recordedBy: e.recordedBy || '',
-            reference: e.reference || e.paymentReference || '',
+            ...normalizePaymentRecorder(e),
+            reference: e.reference || e.referenceNumber || e.reference_number || e.paymentReference || e.payment_reference || '',
             paymentDate: e.paymentDate || e.expenseDate || e.date,
             paymentMethod: e.paymentMethod || 'cash'
           }))
         setGeneralPayments(genPayments)
 
         // Load staff for salary payments
-        const users = await getAllUsers(adminId)
+        // Use unfiltered user list for UUID -> display-name resolution in payment history.
+        // Some legacy accounts have incomplete createdBy/admin links; strict filtering can hide
+        // the user who recorded a payment and render Recorded By as Unknown.
+        const users = await getAllUsers(null)
+        setAllUsers(users)
         const staffUsers = users.filter(u => (u.role === 'cashier' || u.role === 'manager') && u.isActive)
         setStaff(staffUsers)
+
+        // Background: re-sync any locally-saved payments that may have failed to reach Supabase
+        // (e.g., payments recorded when 'recorded_by' UUID bug was present)
+        // This is fire-and-forget — local data is already loaded above.
+        writeSharedData(sharedData, adminId, currentUser?.id, {
+          changedStores: ['supplierPayments', 'expenses']
+        }).catch(() => {})
       } catch (error) {
         console.error("Error loading data:", error)
       }
@@ -112,6 +176,89 @@ export default function SupplierPaymentsPage({ currentUser }) {
 
     loadData()
   }, [currentUser])
+
+  // Real-time and storage-refresh listeners so admin/other users see payments immediately
+  useEffect(() => {
+    const parseGeneralPayments = (expenses) =>
+      (expenses || []).filter(e => {
+        if (e.deletedAt) return false
+        if (e.paymentCategory === 'salary' || e.paymentCategory === 'other') return true
+        if (e.category === 'Salaries' && e.description?.startsWith('Salary:')) return true
+        if (e.description?.startsWith('Payment:')) return true
+        return false
+      }).map(e => ({
+        ...e,
+        paymentCategory: e.paymentCategory || (e.category === 'Salaries' ? 'salary' : 'other'),
+        payeeName: e.payeeName || e.vendorName || (e.description || '').replace(/^(Salary|Payment):\s*/, '') || 'Unknown',
+        ...normalizePaymentRecorder(e),
+        reference: e.reference || e.referenceNumber || e.reference_number || e.paymentReference || e.payment_reference || '',
+        paymentDate: e.paymentDate || e.expenseDate || e.date,
+        paymentMethod: e.paymentMethod || 'cash'
+      }))
+
+    // Background Supabase fetch completed — update state with freshest cloud data
+    const handleStorageRefresh = (event) => {
+      const { data, source } = event.detail || {}
+      if (source !== 'background-cache' || !data) return
+      if (data.supplierPayments) setSupplierPayments(data.supplierPayments.map(normalizePaymentRecorder))
+      if (data.suppliers) setSuppliers(data.suppliers)
+      if (data.expenses) setGeneralPayments(parseGeneralPayments(data.expenses))
+    }
+
+    // Per-store Supabase refresh (from hybridReadAllSharedData per-store fetches)
+    const handleDataRefresh = (event) => {
+      const { storeName, data: freshData, source } = event.detail || {}
+      if (source !== 'supabase-background' || !freshData) return
+      if (storeName === 'supplierPayments') setSupplierPayments(freshData.map(normalizePaymentRecorder))
+      else if (storeName === 'expenses') setGeneralPayments(parseGeneralPayments(freshData))
+      else if (storeName === 'suppliers') setSuppliers(freshData)
+    }
+
+    window.addEventListener('storageRefresh', handleStorageRefresh)
+    window.addEventListener('dataRefresh', handleDataRefresh)
+
+    // Real-time: another user records/changes a supplier payment
+    const unsubPayments = addChangeListener('supplier_payments', (event) => {
+      if (!event.data) return
+      if (event.eventType === 'INSERT' || event.eventType === 'UPDATE') {
+        setSupplierPayments(prev => {
+          const exists = prev.find(p => p.id === event.data.id)
+          const normalized = normalizePaymentRecorder(event.data)
+          if (exists) return prev.map(p => p.id === event.data.id ? { ...p, ...normalized } : p)
+          return [normalized, ...prev]
+        })
+      } else if (event.eventType === 'DELETE') {
+        setSupplierPayments(prev => prev.filter(p => p.id !== event.data.id))
+      }
+    })
+
+    // Real-time: another user records a salary/other expense payment
+    const unsubExpenses = addChangeListener('expenses', (event) => {
+      if (!event.data) return
+      const cu = currentUserRef.current
+      if (!cu?.id) return
+      const adminId = getAdminIdForStorage(cu)
+      // Re-load from IndexedDB to re-apply all filter/transform logic consistently
+      readSharedData(adminId)
+        .then(sharedData => setGeneralPayments(parseGeneralPayments(sharedData.expenses || [])))
+        .catch(() => {})
+    })
+
+    // Keep user map fresh so Recorded By names resolve immediately after user updates
+    const unsubUsers = addChangeListener('users', () => {
+      getAllUsers(null)
+        .then(setAllUsers)
+        .catch(() => {})
+    })
+
+    return () => {
+      window.removeEventListener('storageRefresh', handleStorageRefresh)
+      window.removeEventListener('dataRefresh', handleDataRefresh)
+      unsubPayments()
+      unsubExpenses()
+      unsubUsers()
+    }
+  }, [])
 
   // Calculate supplier balances
   const calculateSupplierBalance = (supplierId) => {
@@ -153,10 +300,12 @@ export default function SupplierPaymentsPage({ currentUser }) {
             ? { ...s, outstandingBalance: supplierBalance.balance - newPayment.amount }
             : s
         )
-        // Include recordedBy in the supplier payment record (survives sync via recorded_by column)
+        // Store both recorder display name and UUID.
+        // recordedBy is for UI, recordedById is mapped to recorded_by during sync.
         const supplierPaymentRecord = {
           ...newPayment,
-          recordedBy: newPayment.recordedBy || currentUser?.name || 'Unknown'
+          recordedBy: newPayment.recordedBy || currentUser?.name || currentUser?.email || 'Unknown User',
+          recordedById: newPayment.recordedById || currentUser?.id || null
         }
         updatedSupplierPayments = [...updatedSupplierPayments, supplierPaymentRecord]
         
@@ -173,7 +322,8 @@ export default function SupplierPaymentsPage({ currentUser }) {
           notes: newPayment.notes || '',
           branchId: newPayment.branchId || null,
           paymentCategory: 'supplier',
-          recordedBy: newPayment.recordedBy || currentUser?.name || 'Unknown',
+          recordedBy: newPayment.recordedBy || currentUser?.name || currentUser?.email || 'Unknown User',
+          recordedById: newPayment.recordedById || currentUser?.id || null,
           paymentReference: newPayment.reference || null
         }]
       } else {
@@ -199,7 +349,8 @@ export default function SupplierPaymentsPage({ currentUser }) {
           branchId: newPayment.branchId || null,
           // These fields now have matching Supabase columns and survive sync
           paymentCategory: newPayment.paymentCategory,
-          recordedBy: newPayment.recordedBy,
+          recordedBy: newPayment.recordedBy || currentUser?.name || currentUser?.email || 'Unknown User',
+          recordedById: newPayment.recordedById || currentUser?.id || null,
           paymentReference: newPayment.reference || null
         }
         updatedExpenses = [...updatedExpenses, expenseEntry]
@@ -219,7 +370,8 @@ export default function SupplierPaymentsPage({ currentUser }) {
         .map(e => ({
           ...e,
           payeeName: e.payeeName || e.vendorName || '',
-          reference: e.reference || e.paymentReference || '',
+          ...normalizePaymentRecorder(e),
+          reference: e.reference || e.referenceNumber || e.reference_number || e.paymentReference || e.payment_reference || '',
           paymentDate: e.paymentDate || e.expenseDate || e.date
         })))
       toast.success('Payment recorded successfully')
@@ -235,7 +387,8 @@ export default function SupplierPaymentsPage({ currentUser }) {
       ...paymentData,
       id: crypto.randomUUID(),
       paymentDate: now.split('T')[0], // DATE format for Supabase (payment_date is DATE type)
-      recordedBy: currentUser?.name || currentUser?.email || "Unknown"
+      recordedBy: getCurrentUserDisplayName(),
+      recordedById: currentUser?.id || null
     }
     savePayment(paymentToAdd)
     setShowPaymentModal(false)
@@ -295,6 +448,12 @@ export default function SupplierPaymentsPage({ currentUser }) {
       other: { label: payment.customCategory || 'Other', className: 'bg-gray-100 text-gray-800 dark:bg-gray-700 dark:text-gray-300' }
     }
     return badges[cat] || badges.other
+  }
+
+  const getPaymentBranchName = (payment) => {
+    const resolvedBranchId = payment.branchId || suppliers.find(s => s.id === payment.supplierId)?.branchId
+    if (!resolvedBranchId) return '—'
+    return branches.find(b => b.id === resolvedBranchId)?.name || '—'
   }
 
   // Calculate totals
@@ -485,13 +644,13 @@ export default function SupplierPaymentsPage({ currentUser }) {
                         </span>
                       </td>
                       <td className="p-4 text-muted-foreground text-sm">
-                        {payment.reference || "N/A"}
+                        {payment.reference || payment.referenceNumber || payment.reference_number || payment.paymentReference || payment.payment_reference || ""}
                       </td>
                       <td className="p-4 text-muted-foreground text-sm">
-                        {payment.branchId ? (branches.find(b => b.id === payment.branchId)?.name || '—') : '—'}
+                        {getPaymentBranchName(payment)}
                       </td>
                       <td className="p-4 text-muted-foreground text-sm">
-                        {payment.recordedBy}
+                        {getRecordedByDisplayName(payment)}
                       </td>
                     </tr>
                     )
@@ -527,7 +686,7 @@ export default function SupplierPaymentsPage({ currentUser }) {
 
 function PaymentModal({ supplier, suppliers, staff, branches, selectedBranchId, isAdmin, userRole, calculateSupplierBalance, onClose, onSave }) {
   // Managers can only pay suppliers or 'other'; only admin can pay salary
-  const defaultCategory = supplier ? 'supplier' : 'supplier'
+  const defaultCategory = 'supplier'
   const [formData, setFormData] = useState({
     paymentCategory: defaultCategory, // 'supplier', 'salary' (admin only), 'other'
     supplierId: supplier?.id || "",
@@ -565,7 +724,12 @@ function PaymentModal({ supplier, suppliers, staff, branches, selectedBranchId, 
 
     if (formData.paymentCategory === 'supplier') {
       const sup = suppliers.find(s => s.id === formData.supplierId)
-      return { ...base, supplierId: formData.supplierId, payeeName: sup?.name || 'Unknown Supplier' }
+      return {
+        ...base,
+        supplierId: formData.supplierId,
+        branchId: base.branchId || sup?.branchId || null,
+        payeeName: sup?.name || 'Unknown Supplier'
+      }
     } else if (formData.paymentCategory === 'salary') {
       const member = filteredStaff.find(s => String(s.id) === String(formData.staffId)) || staff.find(s => String(s.id) === String(formData.staffId))
       return { ...base, staffId: formData.staffId, payeeName: member?.name || formData.payeeName || 'Staff' }

@@ -726,7 +726,8 @@ export default function PosPage({ inventory: initialInventory = [], onInventoryC
             notes: `Customer loan - Due: ${new Date(defaultDueDate).toLocaleDateString()}`,
             transactionId: transaction.id,
             customerId: finalCustomer.id,
-            createdBy: userId
+            createdBy: userId,
+            branchId: currentUser?.branchId || null
           }
           updatedExpenses.push(expenseEntry)
         }

@@ -10,6 +10,9 @@ import { exportCustomersToCSV } from "../utils/csvExport"
 import { BUSINESS_INFO } from '../lib/settings'
 
 export default function CustomersPage({ currentUser }) {
+  const getTransactionTimestamp = (transaction) => (
+    transaction?.timestamp || transaction?.createdAt || transaction?.created_at || null
+  )
   const [customers, setCustomers] = useState([])
   const [users, setUsers] = useState([]) // For cashier filter dropdown
   const [branches, setBranches] = useState([]) // For branch filter dropdown
@@ -107,7 +110,7 @@ export default function CustomersPage({ currentUser }) {
       // Role-based filtering: Cashiers see only their own customers
       if (currentUser?.role === 'cashier') {
         if (customer.createdBy !== currentUser.id) {
-          console.log(`🚫 Filtering out customer ${customer.name} - created by ${customer.createdBy}, current user ${currentUser.id}`)
+          console.log(`🚫 Filtering out customer - not owned by current user`)
           return false
         }
       }
@@ -1144,13 +1147,13 @@ function CustomerDetailsModal({ customer, currentUser, onClose, onBalanceUpdate 
             <div className="space-y-2">
               {transactions
                 .filter(t => t.type === 'loan_payment')
-                .sort((a, b) => new Date(b.timestamp) - new Date(a.timestamp))
+                .sort((a, b) => new Date(getTransactionTimestamp(b) || 0) - new Date(getTransactionTimestamp(a) || 0))
                 .map((payment) => (
                   <div key={payment.id} className="bg-green-50 dark:bg-green-950/30 border border-green-200 dark:border-green-800 rounded-lg p-3">
                     <div className="flex justify-between items-center">
                       <div>
                         <div className="font-semibold text-foreground">
-                          {new Date(payment.timestamp).toLocaleDateString()} {new Date(payment.timestamp).toLocaleTimeString()}
+                          {new Date(getTransactionTimestamp(payment) || 0).toLocaleDateString()} {new Date(getTransactionTimestamp(payment) || 0).toLocaleTimeString()}
                         </div>
                         <div className="text-xs text-muted-foreground">
                           Recorded by: {payment.recordedBy || 'Unknown'}
@@ -1195,7 +1198,7 @@ function CustomerDetailsModal({ customer, currentUser, onClose, onBalanceUpdate 
                     <div className="flex justify-between items-start mb-2">
                       <div>
                         <div className="font-semibold text-foreground">
-                          {new Date(t.timestamp).toLocaleDateString()} {new Date(t.timestamp).toLocaleTimeString()}
+                          {new Date(getTransactionTimestamp(t) || 0).toLocaleDateString()} {new Date(getTransactionTimestamp(t) || 0).toLocaleTimeString()}
                         </div>
                         <div className="text-xs text-muted-foreground">
                           Transaction ID: {t.id}

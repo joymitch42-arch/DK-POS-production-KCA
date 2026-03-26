@@ -1,0 +1,22 @@
+{
+  "name": "dk-pos-whatsapp-ai-bot",
+  "version": "1.0.0",
+  "description": "WhatsApp AI Bot for DK POS - Multi-shop support with local Ollama",
+  "type": "module",
+  "main": "bot.js",
+  "scripts": {
+    "start": "node --dns-result-order=ipv4first bot.js",
+    "dev": "node --dns-result-order=ipv4first --watch bot.js",
+    "test": "node test-ollama.js"
+  },
+  "dependencies": {
+    "@supabase/supabase-js": "^2.39.0",
+    "dotenv": "^16.3.1",
+    "qrcode": "^1.5.4",
+    "qrcode-terminal": "^0.12.0",
+    "tesseract.js": "^5.1.1",
+    "whatsapp-web.js": "^1.23.0"
+  },
+  "author": "David Mbugua",
+  "license": "MIT"
+}

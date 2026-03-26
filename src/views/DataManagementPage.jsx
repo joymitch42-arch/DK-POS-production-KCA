@@ -43,6 +43,9 @@ import {
 } from "lucide-react"
 
 export default function DataManagementPage({ currentUser }) {
+  const getTransactionTimestamp = (transaction) => (
+    transaction?.timestamp || transaction?.createdAt || transaction?.created_at || null
+  )
   // Admin-only access check
   if (!currentUser || currentUser.role !== 'admin') {
     return (
@@ -357,7 +360,8 @@ export default function DataManagementPage({ currentUser }) {
     // Add transactions
     if (data.transactions && data.transactions.length > 0) {
       data.transactions.forEach(t => {
-        const date = new Date(t.timestamp)
+        const transactionTimestamp = getTransactionTimestamp(t)
+        const date = new Date(transactionTimestamp || 0)
         allData.push({
           dataType: 'Transaction',
           name: `${t.items?.length || 0} items sold`,
